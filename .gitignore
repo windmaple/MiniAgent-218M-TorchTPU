@@ -1,0 +1,16 @@
+__pycache__/
+*.py[cod]
+*.so
+.DS_Store
+*.pt
+*.pth
+*.bin
+*.npy
+*.npz
+wandb/
+logs/
+checkpoints/
+data/
+cache/
+tmp/
+.env

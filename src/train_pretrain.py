@@ -1,0 +1,550 @@
+import argparse
+import glob
+import json
+import math
+import os
+import re
+import subprocess
+import time
+from typing import Dict, List, Optional, Tuple
+
+import numpy as np
+import torch
+import torch.nn as nn
+import torch_tpu
+
+try:
+    import wandb
+except ImportError:
+    wandb = None
+
+from config import ModelConfig
+from model import MiniAgentGPT, load_checkpoint, save_checkpoint
+
+
+def query_tpu_telemetry() -> Dict[str, float]:
+    """Query live TPU HBM usage (GiB / %) and duty cycle via tpu-info."""
+    out = {}
+    for cmd in [os.path.expanduser("~/.local/bin/tpu-info"), "tpu-info"]:
+        try:
+            txt = subprocess.check_output([cmd], text=True, stderr=subprocess.STDOUT, timeout=5)
+            m = re.search(r"(\d+\.\d+)\s*GiB\s*/\s*(\d+\.\d+)\s*GiB\s*\|\s*(\d+\.\d+)%", txt)
+            if m:
+                used, total, duty = float(m.group(1)), float(m.group(2)), float(m.group(3))
+                out["tpu/hbm_used_gib"] = used
+                out["tpu/hbm_total_gib"] = total
+                out["tpu/hbm_util_pct"] = round(used / max(1e-6, total) * 100.0, 2)
+                out["tpu/duty_cycle_pct"] = duty
+                return out
+        except Exception:
+            continue
+    return out
+
+
+class DomainShardLoader:
+    """Memory-mapped uint16 token shard loader with domain-weighted sampling."""
+
+    def __init__(
+        self,
+        shards_root: str,
+        domain_weights: Dict[str, float],
+        seq_len: int,
+        seed: int = 42,
+        cursor_state: dict = None,
+    ):
+        self.shards_root = shards_root
+        self.seq_len = seq_len
+        self.rng = np.random.default_rng(seed)
+        self.domains: List[str] = []
+        self.probs: List[float] = []
+        self.shards: Dict[str, List[str]] = {}
+        self.mmaps: Dict[str, np.memmap] = {}
+        self.shard_idx: Dict[str, int] = {}
+        self.pos: Dict[str, int] = {}
+
+        total_w = 0.0
+        for dom, w in domain_weights.items():
+            if w <= 0:
+                continue
+            files = sorted(glob.glob(os.path.join(shards_root, dom, "train_*.bin")))
+            if not files:
+                raise FileNotFoundError(f"No train_*.bin shards found for domain '{dom}' in {shards_root}")
+            self.domains.append(dom)
+            self.probs.append(w)
+            total_w += w
+            self.shards[dom] = files
+            if cursor_state and dom in cursor_state:
+                self.shard_idx[dom] = cursor_state[dom]["shard_idx"] % len(files)
+                self.pos[dom] = cursor_state[dom]["pos"]
+            else:
+                self.shard_idx[dom] = 0
+                self.pos[dom] = 0
+            self._open_shard(dom)
+
+        self.probs = [p / total_w for p in self.probs]
+
+    def _open_shard(self, dom: str):
+        path = self.shards[dom][self.shard_idx[dom]]
+        self.mmaps[dom] = np.memmap(path, dtype=np.uint16, mode="r")
+        if self.pos[dom] + self.seq_len + 1 >= len(self.mmaps[dom]):
+            self.pos[dom] = 0
+
+    def _sample_seq(self, dom: str) -> Tuple[np.ndarray, np.ndarray]:
+        mm = self.mmaps[dom]
+        p = self.pos[dom]
+        need = self.seq_len + 1
+        if p + need > len(mm):
+            fresh = sorted(glob.glob(os.path.join(self.shards_root, dom, "train_*.bin")))
+            if len(fresh) > len(self.shards[dom]):
+                self.shards[dom] = fresh
+            self.shard_idx[dom] = (self.shard_idx[dom] + 1) % len(self.shards[dom])
+            self.pos[dom] = int(self.rng.integers(0, min(4096, max(1, self.seq_len))))
+            self._open_shard(dom)
+            mm = self.mmaps[dom]
+            p = self.pos[dom]
+        chunk = mm[p : p + need].astype(np.int64)
+        self.pos[dom] = p + self.seq_len
+        return chunk[:-1], chunk[1:]
+
+    def next_batch(self, batch_size: int) -> Tuple[torch.Tensor, torch.Tensor]:
+        dom_choices = self.rng.choice(len(self.domains), size=batch_size, p=self.probs)
+        xs = np.empty((batch_size, self.seq_len), dtype=np.int64)
+        ys = np.empty((batch_size, self.seq_len), dtype=np.int64)
+        for i, d_idx in enumerate(dom_choices):
+            x, y = self._sample_seq(self.domains[d_idx])
+            xs[i] = x
+            ys[i] = y
+        return torch.from_numpy(xs), torch.from_numpy(ys)
+
+    def state_dict(self) -> dict:
+        return {
+            dom: {"shard_idx": self.shard_idx[dom], "pos": self.pos[dom]}
+            for dom in self.domains
+        }
+
+
+class HybridMuonAdamW:
+    """Zero-recompile TPU-compiled Muon (2D hidden weights) + AdamW (embeddings & norms)."""
+
+    def __init__(
+        self,
+        model: MiniAgentGPT,
+        device: torch.device,
+        muon_lr: float = 1.5e-3,
+        adam_lr: float = 6e-4,
+        muon_wd: float = 0.02,
+        adam_wd: float = 0.01,
+        grad_clip: float = 1.0,
+    ):
+        self.device = device
+        self.muon_base_lr = muon_lr
+        self.adam_base_lr = adam_lr
+        self.muon_wd = muon_wd
+        self.grad_clip = grad_clip
+
+        self.muon_params: List[nn.Parameter] = []
+        self.muon_scales: List[float] = []
+        self.muon_bufs: List[torch.Tensor] = []
+        adam_decay: List[nn.Parameter] = []
+        adam_nodecay: List[nn.Parameter] = []
+
+        for name, p in model.named_parameters():
+            if not p.requires_grad:
+                continue
+            if p.ndim == 2 and "tok_emb" not in name and "lm_head" not in name:
+                self.muon_params.append(p)
+                self.muon_scales.append(0.2 * math.sqrt(max(p.shape[0], p.shape[1])))
+                self.muon_bufs.append(torch.zeros_like(p.data))
+            elif p.ndim >= 2:
+                adam_decay.append(p)
+            else:
+                adam_nodecay.append(p)
+
+        self.all_params = list(self.muon_params) + adam_decay + adam_nodecay
+        self.adam_lr_t = torch.tensor(adam_lr, device=device, dtype=torch.float32)
+        self.muon_lr_t = torch.tensor(muon_lr, device=device, dtype=torch.float32)
+        self.clip_t = torch.tensor(grad_clip, device=device, dtype=torch.float32)
+
+        self.adam = torch.optim.AdamW(
+            [
+                {"params": adam_decay, "weight_decay": adam_wd},
+                {"params": adam_nodecay, "weight_decay": 0.0},
+            ],
+            lr=self.adam_lr_t,
+            betas=(0.9, 0.95),
+            eps=1e-8,
+            capturable=True,
+        )
+        self._compiled_adam = torch.compile(self.adam.step, backend="tpu", dynamic=False)
+
+        muon_params = self.muon_params
+        muon_bufs = self.muon_bufs
+        muon_scales = self.muon_scales
+        all_params = self.all_params
+
+        for p in self.all_params:
+            p.grad = torch.zeros_like(p.data)
+
+        def _zero_grads():
+            for p in all_params:
+                p.grad.zero_()
+
+        self._compiled_zero_grad = torch.compile(_zero_grads, backend="tpu", dynamic=False)
+
+        def _clip_and_muon(muon_lr_tensor: torch.Tensor, clip_max: torch.Tensor) -> torch.Tensor:
+            sq_sum = torch.zeros((), device=muon_lr_tensor.device, dtype=torch.float32)
+            for p in all_params:
+                g = p.grad
+                sq_sum = sq_sum + g.float().pow(2).sum()
+            grad_norm = torch.sqrt(sq_sum + 1e-12)
+            clip_coef = torch.clamp(clip_max / (grad_norm + 1e-6), max=1.0)
+
+            for p in all_params:
+                p.grad.mul_(clip_coef)
+
+            a, b, c = 3.4445, -4.7750, 2.0315
+            wd_factor = 1.0 - muon_lr_tensor * muon_wd
+            for p, buf, sc in zip(muon_params, muon_bufs, muon_scales):
+                g = p.grad
+                buf.mul_(0.95).add_(g, alpha=0.05)
+                u = g.add(buf, alpha=0.95)
+                u_norm = u.float().norm() + 1e-7
+                X = (u.float() / u_norm).bfloat16()
+                transposed = X.size(0) > X.size(1)
+                if transposed:
+                    X = X.T
+                for _ in range(5):
+                    A = X @ X.T
+                    B = b * A + c * (A @ A)
+                    X = a * X + B @ X
+                if transposed:
+                    X = X.T
+                p.data.mul_(wd_factor).sub_(X.float() * (muon_lr_tensor * sc))
+            return grad_norm
+
+        self._compiled_clip_and_muon = torch.compile(_clip_and_muon, backend="tpu", dynamic=False)
+
+    def zero_grad(self):
+        self._compiled_zero_grad()
+
+    def step(self, lr_mult: float) -> torch.Tensor:
+        self.muon_lr_t.fill_(self.muon_base_lr * lr_mult)
+        self.adam_lr_t.fill_(self.adam_base_lr * lr_mult)
+        grad_norm = self._compiled_clip_and_muon(self.muon_lr_t, self.clip_t)
+        self._compiled_adam()
+        return grad_norm
+
+
+def get_lr_mult(
+    step: int,
+    max_steps: int,
+    warmup_steps: int,
+    decay_steps: int,
+    min_lr_ratio: float,
+    start_step: int = 0,
+    resume_warmup: int = 0,
+) -> float:
+    base = 1.0
+    if step < warmup_steps:
+        base = (step + 1) / max(1, warmup_steps)
+    elif decay_steps > 0:
+        decay_start = max_steps - decay_steps
+        if step >= decay_start:
+            progress = min(1.0, (step - decay_start) / max(1, decay_steps))
+            base = min_lr_ratio + 0.5 * (1.0 - min_lr_ratio) * (1.0 + math.cos(math.pi * progress))
+    if resume_warmup > 0 and start_step > 0 and step < start_step + resume_warmup:
+        ramp = (step - start_step + 1) / resume_warmup
+        base = base * ramp
+    return base
+
+
+@torch.no_grad()
+def evaluate_validation(
+    compiled_eval,
+    shards_root: str,
+    domains: List[str],
+    batch_size: int,
+    seq_len: int,
+    device: torch.device,
+    eval_batches: int = 20,
+) -> Dict[str, float]:
+    results = {}
+    for dom in domains:
+        val_path = os.path.join(shards_root, dom, "val.bin")
+        if not os.path.exists(val_path):
+            continue
+        mm = np.memmap(val_path, dtype=np.uint16, mode="r")
+        max_batches = min(eval_batches, (len(mm) - 1) // (batch_size * seq_len))
+        if max_batches <= 0:
+            continue
+        losses = []
+        for b in range(max_batches):
+            offset = b * batch_size * seq_len
+            chunk = mm[offset : offset + batch_size * seq_len + 1].astype(np.int64)
+            x = torch.from_numpy(chunk[:-1].reshape(batch_size, seq_len)).to(device)
+            y = torch.from_numpy(chunk[1:].reshape(batch_size, seq_len)).to(device)
+            with torch.amp.autocast("tpu", dtype=torch.bfloat16):
+                loss = compiled_eval(x, y)
+            losses.append(loss.item())
+        mean_loss = float(np.mean(losses))
+        results[dom] = round(mean_loss, 4)
+        results[f"{dom}_ppl"] = round(math.exp(min(20.0, mean_loss)), 2)
+    return results
+
+
+def parse_weights(s: str) -> Dict[str, float]:
+    out = {}
+    for part in s.split(","):
+        k, v = part.strip().split("=")
+        out[k.strip()] = float(v.strip())
+    return out
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--stage", type=str, required=True, choices=["stage1_base", "stage2_midtrain"])
+    parser.add_argument("--shards_root", type=str, default=os.path.expanduser("~/data/miniagent/data/shards"))
+    parser.add_argument("--domain_weights", type=str, required=True)
+    parser.add_argument("--out_dir", type=str, required=True)
+    parser.add_argument("--log_file", type=str, required=True)
+    parser.add_argument("--init_from", type=str, default="")
+    parser.add_argument("--resume", action="store_true")
+    parser.add_argument("--resume_warmup", type=int, default=100)
+    parser.add_argument("--seq_len", type=int, default=1024)
+    parser.add_argument("--batch_size", type=int, default=24)
+    parser.add_argument("--ce_chunks", type=int, default=12)
+    parser.add_argument("--grad_accum", type=int, default=11)
+    parser.add_argument("--max_steps", type=int, default=20500)
+    parser.add_argument("--warmup_steps", type=int, default=400)
+    parser.add_argument("--decay_steps", type=int, default=0)
+    parser.add_argument("--min_lr_ratio", type=float, default=0.05)
+    parser.add_argument("--muon_lr", type=float, default=1.5e-3)
+    parser.add_argument("--adam_lr", type=float, default=6e-4)
+    parser.add_argument("--muon_wd", type=float, default=0.02)
+    parser.add_argument("--adam_wd", type=float, default=0.01)
+    parser.add_argument("--grad_clip", type=float, default=1.0)
+    parser.add_argument("--log_every", type=int, default=50)
+    parser.add_argument("--eval_every", type=int, default=1000)
+    parser.add_argument("--save_every", type=int, default=2000)
+    parser.add_argument("--max_hours", type=float, default=6.0)
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--wandb_project", type=str, default="miniagent-218m-torchtpu")
+    parser.add_argument("--wandb_group", type=str, default="miniagent-218m-v1")
+    parser.add_argument("--wandb_run_id", type=str, default="")
+    parser.add_argument("--wandb_resume", type=str, default="allow")
+    args = parser.parse_args()
+
+    os.makedirs(args.out_dir, exist_ok=True)
+    os.makedirs(os.path.dirname(args.log_file), exist_ok=True)
+
+    torch.manual_seed(args.seed)
+    np.random.seed(args.seed)
+    device = torch.device("tpu")
+
+    start_step = 0
+    cursor_state = None
+    tokens_seen = 0
+    latest_ckpt = os.path.join(args.out_dir, "latest.pt")
+
+    if args.resume and os.path.exists(latest_ckpt):
+        print(f"Resuming {args.stage} from {latest_ckpt}", flush=True)
+        model, extra = load_checkpoint(latest_ckpt, device, max_seq_len=max(2048, args.seq_len))
+        model.cfg.ce_chunks = args.ce_chunks
+        start_step = extra.get("step", 0)
+        tokens_seen = extra.get("tokens_seen", 0)
+        cursor_state = extra.get("cursor_state", None)
+    elif args.init_from:
+        print(f"Initializing {args.stage} weights from {args.init_from}", flush=True)
+        model, extra = load_checkpoint(args.init_from, device, max_seq_len=max(2048, args.seq_len))
+        model.cfg.ce_chunks = args.ce_chunks
+        tokens_seen = extra.get("tokens_seen", 0)
+    else:
+        cfg = ModelConfig(max_seq_len=max(2048, args.seq_len), ce_chunks=args.ce_chunks)
+        model = MiniAgentGPT(cfg).to(device)
+
+    n_params = model.num_parameters()
+    n_non_emb = model.num_parameters(non_embedding=True)
+    toks_per_step = args.batch_size * args.seq_len * args.grad_accum
+    print(
+        f"=== {args.stage} | params={n_params/1e6:.2f}M (non_emb={n_non_emb/1e6:.2f}M) | "
+        f"B={args.batch_size} T={args.seq_len} CH={args.ce_chunks} GA={args.grad_accum} ({toks_per_step:,} tok/step) | "
+        f"steps={start_step}->{args.max_steps} | max_hours={args.max_hours} ===",
+        flush=True,
+    )
+
+    # Init W&B
+    wb_run = None
+    if wandb is not None and args.wandb_project:
+        wb_kwargs = dict(
+            project=args.wandb_project,
+            group=args.wandb_group,
+            name=args.stage,
+            dir=os.path.expanduser("~/data/miniagent/wandb"),
+            config={
+                **model.cfg.to_dict(),
+                "stage": args.stage,
+                "batch_size": args.batch_size,
+                "seq_len": args.seq_len,
+                "grad_accum": args.grad_accum,
+                "toks_per_step": toks_per_step,
+                "muon_lr": args.muon_lr,
+                "adam_lr": args.adam_lr,
+                "domain_weights": args.domain_weights,
+                "n_params": n_params,
+            },
+        )
+        if args.wandb_run_id:
+            wb_kwargs["id"] = args.wandb_run_id
+            wb_kwargs["resume"] = args.wandb_resume
+        os.makedirs(os.path.expanduser("~/data/miniagent/wandb"), exist_ok=True)
+        wb_run = wandb.init(**wb_kwargs)
+        print(f"[W&B] Tracking run: {wb_run.url}", flush=True)
+
+    weights = parse_weights(args.domain_weights)
+    loader = DomainShardLoader(args.shards_root, weights, seq_len=args.seq_len, seed=args.seed + start_step, cursor_state=cursor_state)
+    optimizer = HybridMuonAdamW(
+        model,
+        device=device,
+        muon_lr=args.muon_lr,
+        adam_lr=args.adam_lr,
+        muon_wd=args.muon_wd,
+        adam_wd=args.adam_wd,
+        grad_clip=args.grad_clip,
+    )
+
+    compiled_train = torch.compile(model, backend="tpu", dynamic=False)
+    compiled_eval = torch.compile(lambda x, y: model(x, y), backend="tpu", dynamic=False)
+
+    t_start = time.time()
+    t_interval = t_start
+    interval_steps = 0
+    eval_domains = [d for d in ["fineweb_edu", "cosmopedia", "finemath", "code"] if os.path.exists(os.path.join(args.shards_root, d, "val.bin"))]
+
+    step = start_step
+    for step in range(start_step, args.max_steps):
+        model.train()
+        optimizer.zero_grad()
+        step_loss = torch.zeros((), device=device, dtype=torch.float32)
+
+        for _ in range(args.grad_accum):
+            x_cpu, y_cpu = loader.next_batch(args.batch_size)
+            x = x_cpu.to(device)
+            y = y_cpu.to(device)
+            with torch.amp.autocast("tpu", dtype=torch.bfloat16):
+                loss = compiled_train(x, y) / args.grad_accum
+            loss.backward()
+            step_loss = step_loss + loss.detach()
+
+        lr_mult = get_lr_mult(
+            step, args.max_steps, args.warmup_steps, args.decay_steps, args.min_lr_ratio,
+            start_step=start_step, resume_warmup=args.resume_warmup if args.resume else 0,
+        )
+        grad_norm = optimizer.step(lr_mult)
+        tokens_seen += toks_per_step
+        interval_steps += 1
+
+        if (step + 1) % args.log_every == 0 or step == start_step:
+            torch.accelerator.synchronize()
+            loss_val = step_loss.item()
+            gn_val = grad_norm.item()
+            now = time.time()
+            dt = now - t_interval
+            tok_s = (interval_steps * toks_per_step) / max(1e-3, dt)
+            elapsed_h = (now - t_start) / 3600.0
+            flops_per_tok = 6 * n_params + 12 * model.cfg.n_layers * model.cfg.d_model * args.seq_len
+            mfu = (flops_per_tok * tok_s) / 918e12 * 100.0
+            rem_steps = args.max_steps - (step + 1)
+            eta_h = (rem_steps * toks_per_step / max(1.0, tok_s)) / 3600.0
+            tpu_tel = query_tpu_telemetry() if ((step + 1) % (args.log_every * 4) == 0 or step == start_step) else {}
+            rec = {
+                "stage": args.stage,
+                "step": step + 1,
+                "tokens_seen_B": round(tokens_seen / 1e9, 4),
+                "loss": round(loss_val, 4),
+                "grad_norm": round(gn_val, 3),
+                "lr_mult": round(lr_mult, 4),
+                "tok_per_sec": round(tok_s, 1),
+                "mfu_pct": round(mfu, 1),
+                "elapsed_h": round(elapsed_h, 3),
+                "eta_h": round(eta_h, 2),
+                **tpu_tel,
+            }
+            hbm_msg = f" | HBM={tpu_tel['tpu/hbm_used_gib']:.2f}/{tpu_tel['tpu/hbm_total_gib']:.2f}GiB ({tpu_tel['tpu/hbm_util_pct']:.1f}%)" if "tpu/hbm_used_gib" in tpu_tel else ""
+            print(
+                f"[{args.stage}] step={step+1:5d}/{args.max_steps} | tok={tokens_seen/1e9:5.3f}B | "
+                f"loss={loss_val:.4f} | gn={gn_val:.2f} | lr_m={lr_mult:.3f} | "
+                f"{tok_s/1e3:5.1f}k tok/s ({mfu:4.1f}% MFU){hbm_msg} | elapsed={elapsed_h:.2f}h | eta={eta_h:.2f}h",
+                flush=True,
+            )
+            with open(args.log_file, "a") as lf:
+                lf.write(json.dumps(rec) + "\n")
+            if wb_run is not None:
+                wb_metrics = {
+                    "train/loss": loss_val,
+                    "train/grad_norm": gn_val,
+                    "train/lr_mult": lr_mult,
+                    "train/muon_lr": args.muon_lr * lr_mult,
+                    "train/adam_lr": args.adam_lr * lr_mult,
+                    "train/tokens_seen_B": tokens_seen / 1e9,
+                    "perf/tok_per_sec": tok_s,
+                    "perf/mfu_pct": mfu,
+                    **tpu_tel,
+                }
+                wb_run.log(wb_metrics, step=step + 1)
+            t_interval = time.time()
+            interval_steps = 0
+
+        if (step + 1) % args.eval_every == 0:
+            model.eval()
+            val_metrics = evaluate_validation(compiled_eval, args.shards_root, eval_domains, args.batch_size, args.seq_len, device)
+            val_rec = {"stage": args.stage, "event": "eval", "step": step + 1, "tokens_seen_B": round(tokens_seen / 1e9, 4), **val_metrics}
+            print(f"[{args.stage} EVAL] step={step+1} | {val_metrics}", flush=True)
+            with open(args.log_file, "a") as lf:
+                lf.write(json.dumps(val_rec) + "\n")
+            if wb_run is not None:
+                wb_run.log({f"val/{k}": v for k, v in val_metrics.items()}, step=step + 1)
+            t_interval = time.time()
+            interval_steps = 0
+
+        if (step + 1) % args.save_every == 0:
+            extra = {
+                "stage": args.stage,
+                "step": step + 1,
+                "tokens_seen": tokens_seen,
+                "cursor_state": loader.state_dict(),
+            }
+            save_checkpoint(model, latest_ckpt, extra=extra)
+            save_checkpoint(model, os.path.join(args.out_dir, f"step_{step+1:06d}.pt"), extra=extra)
+            print(f"[{args.stage}] Saved checkpoint at step {step+1}", flush=True)
+            t_interval = time.time()
+            interval_steps = 0
+
+        if (time.time() - t_start) / 3600.0 >= args.max_hours:
+            print(f"[{args.stage}] Reached max_hours={args.max_hours:.2f}h at step {step+1}. Stopping cleanly.", flush=True)
+            break
+
+    model.eval()
+    val_metrics = evaluate_validation(compiled_eval, args.shards_root, eval_domains, args.batch_size, args.seq_len, device, eval_batches=32)
+    final_step = step + 1 if args.max_steps > start_step else start_step
+    final_rec = {"stage": args.stage, "event": "final_eval", "step": final_step, "tokens_seen_B": round(tokens_seen / 1e9, 4), **val_metrics}
+    print(f"[{args.stage} FINAL EVAL] step={final_step} | {val_metrics}", flush=True)
+    with open(args.log_file, "a") as lf:
+        lf.write(json.dumps(final_rec) + "\n")
+    if wb_run is not None:
+        wb_run.log({f"val/{k}": v for k, v in val_metrics.items()}, step=final_step)
+        wb_run.finish()
+
+    extra = {
+        "stage": args.stage,
+        "step": final_step,
+        "tokens_seen": tokens_seen,
+        "val_metrics": val_metrics,
+        "cursor_state": loader.state_dict(),
+    }
+    save_checkpoint(model, os.path.join(args.out_dir, "final.pt"), extra=extra)
+    save_checkpoint(model, latest_ckpt, extra=extra)
+    print(f"[{args.stage}] COMPLETE! Saved final.pt ({tokens_seen/1e9:.3f}B tokens, {(time.time()-t_start)/3600:.2f}h)", flush=True)
+
+
+if __name__ == "__main__":
+    main()
