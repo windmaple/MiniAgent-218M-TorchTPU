@@ -38,7 +38,7 @@ def tokenize_stream(
         with open(meta_path) as f:
             meta = json.load(f)
         if meta.get("total_train_tokens", 0) >= target_tokens * 0.98:
-            print(f"[{domain}] Already complete ({meta[total_train_tokens]/1e6:.1f}M tokens). Skipping.", flush=True)
+            print(f"[{domain}] Already complete ({meta['total_train_tokens']/1e6:.1f}M tokens). Skipping.", flush=True)
             return meta
 
     t0 = time.time()

@@ -15,6 +15,7 @@ class ModelConfig:
     tie_embeddings: bool = True
     ce_chunks: int = 8
     z_loss_weight: float = 1e-4
+    grad_checkpoint: bool = False
 
     @property
     def head_dim(self) -> int:

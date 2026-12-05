@@ -10,6 +10,8 @@ from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 import torch
+import torch.distributed as dist
+import torch.distributed._functional_collectives as funcol
 import torch.nn as nn
 import torch_tpu
 
@@ -20,25 +22,14 @@ except ImportError:
 
 from config import ModelConfig
 from model import MiniAgentGPT, load_checkpoint, save_checkpoint
-
-
-def query_tpu_telemetry() -> Dict[str, float]:
-    """Query live TPU HBM usage (GiB / %) and duty cycle via tpu-info."""
-    out = {}
-    for cmd in [os.path.expanduser("~/.local/bin/tpu-info"), "tpu-info"]:
-        try:
-            txt = subprocess.check_output([cmd], text=True, stderr=subprocess.STDOUT, timeout=5)
-            m = re.search(r"(\d+\.\d+)\s*GiB\s*/\s*(\d+\.\d+)\s*GiB\s*\|\s*(\d+\.\d+)%", txt)
-            if m:
-                used, total, duty = float(m.group(1)), float(m.group(2)), float(m.group(3))
-                out["tpu/hbm_used_gib"] = used
-                out["tpu/hbm_total_gib"] = total
-                out["tpu/hbm_util_pct"] = round(used / max(1e-6, total) * 100.0, 2)
-                out["tpu/duty_cycle_pct"] = duty
-                return out
-        except Exception:
-            continue
-    return out
+from tpu_dist import (
+    broadcast_model,
+    cleanup_distributed,
+    coalesced_all_reduce_grads,
+    get_peak_bf16_flops,
+    init_tpu_distributed,
+    query_tpu_telemetry,
+)
 
 
 class DomainShardLoader:
@@ -51,10 +42,14 @@ class DomainShardLoader:
         seq_len: int,
         seed: int = 42,
         cursor_state: dict = None,
+        rank: int = 0,
+        world_size: int = 1,
     ):
         self.shards_root = shards_root
         self.seq_len = seq_len
-        self.rng = np.random.default_rng(seed)
+        self.rank = rank
+        self.world_size = world_size
+        self.rng = np.random.default_rng(seed + rank * 10007)
         self.domains: List[str] = []
         self.probs: List[float] = []
         self.shards: Dict[str, List[str]] = {}
@@ -74,12 +69,18 @@ class DomainShardLoader:
             total_w += w
             self.shards[dom] = files
             if cursor_state and dom in cursor_state:
-                self.shard_idx[dom] = cursor_state[dom]["shard_idx"] % len(files)
-                self.pos[dom] = cursor_state[dom]["pos"]
+                base_shard = cursor_state[dom]["shard_idx"] % len(files)
+                base_pos = cursor_state[dom]["pos"]
+                self.shard_idx[dom] = (base_shard + rank) % len(files)
+                self.pos[dom] = base_pos + (rank * seq_len * 1024 if len(files) < world_size else 0)
             else:
-                self.shard_idx[dom] = 0
+                self.shard_idx[dom] = rank % len(files)
                 self.pos[dom] = 0
             self._open_shard(dom)
+            if not (cursor_state and dom in cursor_state) and world_size > 1 and len(files) < world_size:
+                # Stagger starting position across ranks within a single shard
+                shard_len = len(self.mmaps[dom])
+                self.pos[dom] = (rank * (shard_len // world_size)) % max(1, shard_len - seq_len - 1)
 
         self.probs = [p / total_w for p in self.probs]
 
@@ -135,8 +136,12 @@ class HybridMuonAdamW:
         muon_wd: float = 0.02,
         adam_wd: float = 0.01,
         grad_clip: float = 1.0,
+        rank: int = 0,
+        world_size: int = 1,
     ):
         self.device = device
+        self.rank = rank
+        self.world_size = world_size
         self.muon_base_lr = muon_lr
         self.adam_base_lr = adam_lr
         self.muon_wd = muon_wd
@@ -192,6 +197,9 @@ class HybridMuonAdamW:
         self._compiled_zero_grad = torch.compile(_zero_grads, backend="tpu", dynamic=False)
 
         def _clip_and_muon(muon_lr_tensor: torch.Tensor, clip_max: torch.Tensor) -> torch.Tensor:
+            if world_size > 1:
+                coalesced_all_reduce_grads(all_params, world_size, average=True, use_bf16=True)
+
             sq_sum = torch.zeros((), device=muon_lr_tensor.device, dtype=torch.float32)
             for p in all_params:
                 g = p.grad
@@ -204,22 +212,52 @@ class HybridMuonAdamW:
 
             a, b, c = 3.4445, -4.7750, 2.0315
             wd_factor = 1.0 - muon_lr_tensor * muon_wd
-            for p, buf, sc in zip(muon_params, muon_bufs, muon_scales):
-                g = p.grad
-                buf.mul_(0.95).add_(g, alpha=0.05)
-                u = g.add(buf, alpha=0.95)
-                u_norm = u.float().norm() + 1e-7
-                X = (u.float() / u_norm).bfloat16()
-                transposed = X.size(0) > X.size(1)
-                if transposed:
-                    X = X.T
-                for _ in range(5):
-                    A = X @ X.T
-                    B = b * A + c * (A @ A)
-                    X = a * X + B @ X
-                if transposed:
-                    X = X.T
-                p.data.mul_(wd_factor).sub_(X.float() * (muon_lr_tensor * sc))
+            if world_size > 1:
+                # 8-way sharded Muon Newton-Schulz: each chip orthogonalizes 1/world_size of 2D matrices
+                ranks = list(range(world_size))
+                upd_parts = []
+                for idx, (p, buf, sc) in enumerate(zip(muon_params, muon_bufs, muon_scales)):
+                    g = p.grad
+                    buf.mul_(0.95).add_(g, alpha=0.05)
+                    if idx % world_size == rank:
+                        u = g.add(buf, alpha=0.95)
+                        u_norm = u.float().norm() + 1e-7
+                        X = (u.float() / u_norm).bfloat16()
+                        transposed = X.size(0) > X.size(1)
+                        if transposed:
+                            X = X.T
+                        for _ in range(5):
+                            A = X @ X.T
+                            B = b * A + c * (A @ A)
+                            X = a * X + B @ X
+                        if transposed:
+                            X = X.T
+                        upd_parts.append((X * (muon_lr_tensor * sc).bfloat16()).reshape(-1))
+                    else:
+                        upd_parts.append(torch.zeros(p.numel(), device=p.device, dtype=torch.bfloat16))
+                flat_upd = funcol.all_reduce(torch.cat(upd_parts), "sum", ranks)
+                off = 0
+                for p in muon_params:
+                    n = p.numel()
+                    p.data.mul_(wd_factor).sub_(flat_upd[off : off + n].view_as(p).float())
+                    off += n
+            else:
+                for p, buf, sc in zip(muon_params, muon_bufs, muon_scales):
+                    g = p.grad
+                    buf.mul_(0.95).add_(g, alpha=0.05)
+                    u = g.add(buf, alpha=0.95)
+                    u_norm = u.float().norm() + 1e-7
+                    X = (u.float() / u_norm).bfloat16()
+                    transposed = X.size(0) > X.size(1)
+                    if transposed:
+                        X = X.T
+                    for _ in range(5):
+                        A = X @ X.T
+                        B = b * A + c * (A @ A)
+                        X = a * X + B @ X
+                    if transposed:
+                        X = X.T
+                    p.data.mul_(wd_factor).sub_(X.float() * (muon_lr_tensor * sc))
             return grad_norm
 
         self._compiled_clip_and_muon = torch.compile(_clip_and_muon, backend="tpu", dynamic=False)
@@ -267,6 +305,8 @@ def evaluate_validation(
     seq_len: int,
     device: torch.device,
     eval_batches: int = 20,
+    rank: int = 0,
+    world_size: int = 1,
 ) -> Dict[str, float]:
     results = {}
     for dom in domains:
@@ -277,16 +317,23 @@ def evaluate_validation(
         max_batches = min(eval_batches, (len(mm) - 1) // (batch_size * seq_len))
         if max_batches <= 0:
             continue
-        losses = []
-        for b in range(max_batches):
+        loss_sum = 0.0
+        n_local = 0
+        for b in range(rank, max_batches, world_size):
             offset = b * batch_size * seq_len
             chunk = mm[offset : offset + batch_size * seq_len + 1].astype(np.int64)
             x = torch.from_numpy(chunk[:-1].reshape(batch_size, seq_len)).to(device)
             y = torch.from_numpy(chunk[1:].reshape(batch_size, seq_len)).to(device)
             with torch.amp.autocast("tpu", dtype=torch.bfloat16):
                 loss = compiled_eval(x, y)
-            losses.append(loss.item())
-        mean_loss = float(np.mean(losses))
+            loss_sum += loss.item()
+            n_local += 1
+        if world_size > 1:
+            stats = torch.tensor([loss_sum, float(n_local)], device=device, dtype=torch.float32)
+            dist.all_reduce(stats, op=dist.ReduceOp.SUM)
+            mean_loss = float((stats[0] / stats[1].clamp(min=1.0)).item())
+        else:
+            mean_loss = float(loss_sum / max(1, n_local))
         results[dom] = round(mean_loss, 4)
         results[f"{dom}_ppl"] = round(math.exp(min(20.0, mean_loss)), 2)
     return results
@@ -334,12 +381,17 @@ def main():
     parser.add_argument("--wandb_resume", type=str, default="allow")
     args = parser.parse_args()
 
-    os.makedirs(args.out_dir, exist_ok=True)
-    os.makedirs(os.path.dirname(args.log_file), exist_ok=True)
+    rank, world_size, local_rank, device = init_tpu_distributed()
+    is_main = rank == 0
+
+    if is_main:
+        os.makedirs(args.out_dir, exist_ok=True)
+        os.makedirs(os.path.dirname(args.log_file), exist_ok=True)
+    if world_size > 1:
+        dist.barrier()
 
     torch.manual_seed(args.seed)
-    np.random.seed(args.seed)
-    device = torch.device("tpu")
+    np.random.seed(args.seed + rank)
 
     start_step = 0
     cursor_state = None
@@ -347,14 +399,16 @@ def main():
     latest_ckpt = os.path.join(args.out_dir, "latest.pt")
 
     if args.resume and os.path.exists(latest_ckpt):
-        print(f"Resuming {args.stage} from {latest_ckpt}", flush=True)
+        if is_main:
+            print(f"Resuming {args.stage} from {latest_ckpt}", flush=True)
         model, extra = load_checkpoint(latest_ckpt, device, max_seq_len=max(2048, args.seq_len))
         model.cfg.ce_chunks = args.ce_chunks
         start_step = extra.get("step", 0)
         tokens_seen = extra.get("tokens_seen", 0)
         cursor_state = extra.get("cursor_state", None)
     elif args.init_from:
-        print(f"Initializing {args.stage} weights from {args.init_from}", flush=True)
+        if is_main:
+            print(f"Initializing {args.stage} weights from {args.init_from}", flush=True)
         model, extra = load_checkpoint(args.init_from, device, max_seq_len=max(2048, args.seq_len))
         model.cfg.ce_chunks = args.ce_chunks
         tokens_seen = extra.get("tokens_seen", 0)
@@ -362,19 +416,24 @@ def main():
         cfg = ModelConfig(max_seq_len=max(2048, args.seq_len), ce_chunks=args.ce_chunks)
         model = MiniAgentGPT(cfg).to(device)
 
+    broadcast_model(model, world_size)
+
     n_params = model.num_parameters()
     n_non_emb = model.num_parameters(non_embedding=True)
-    toks_per_step = args.batch_size * args.seq_len * args.grad_accum
-    print(
-        f"=== {args.stage} | params={n_params/1e6:.2f}M (non_emb={n_non_emb/1e6:.2f}M) | "
-        f"B={args.batch_size} T={args.seq_len} CH={args.ce_chunks} GA={args.grad_accum} ({toks_per_step:,} tok/step) | "
-        f"steps={start_step}->{args.max_steps} | max_hours={args.max_hours} ===",
-        flush=True,
-    )
+    toks_per_step = args.batch_size * args.seq_len * args.grad_accum * world_size
+    peak_bf16_flops = get_peak_bf16_flops(world_size)
+    if is_main:
+        print(
+            f"=== {args.stage} | chips={world_size} (peak={peak_bf16_flops/1e12:.0f} TF) | "
+            f"params={n_params/1e6:.2f}M (non_emb={n_non_emb/1e6:.2f}M) | "
+            f"B_per_chip={args.batch_size} T={args.seq_len} CH={args.ce_chunks} GA={args.grad_accum} ({toks_per_step:,} tok/step) | "
+            f"steps={start_step}->{args.max_steps} | max_hours={args.max_hours} ===",
+            flush=True,
+        )
 
-    # Init W&B
+    # Init W&B (rank 0 only)
     wb_run = None
-    if wandb is not None and args.wandb_project:
+    if is_main and wandb is not None and args.wandb_project:
         wb_kwargs = dict(
             project=args.wandb_project,
             group=args.wandb_group,
@@ -383,7 +442,9 @@ def main():
             config={
                 **model.cfg.to_dict(),
                 "stage": args.stage,
-                "batch_size": args.batch_size,
+                "world_size": world_size,
+                "batch_size_per_chip": args.batch_size,
+                "global_batch_size": args.batch_size * world_size,
                 "seq_len": args.seq_len,
                 "grad_accum": args.grad_accum,
                 "toks_per_step": toks_per_step,
@@ -401,7 +462,15 @@ def main():
         print(f"[W&B] Tracking run: {wb_run.url}", flush=True)
 
     weights = parse_weights(args.domain_weights)
-    loader = DomainShardLoader(args.shards_root, weights, seq_len=args.seq_len, seed=args.seed + start_step, cursor_state=cursor_state)
+    loader = DomainShardLoader(
+        args.shards_root,
+        weights,
+        seq_len=args.seq_len,
+        seed=args.seed + start_step,
+        cursor_state=cursor_state,
+        rank=rank,
+        world_size=world_size,
+    )
     optimizer = HybridMuonAdamW(
         model,
         device=device,
@@ -410,6 +479,8 @@ def main():
         muon_wd=args.muon_wd,
         adam_wd=args.adam_wd,
         grad_clip=args.grad_clip,
+        rank=rank,
+        world_size=world_size,
     )
 
     compiled_train = torch.compile(model, backend="tpu", dynamic=False)
@@ -440,110 +511,139 @@ def main():
             start_step=start_step, resume_warmup=args.resume_warmup if args.resume else 0,
         )
         grad_norm = optimizer.step(lr_mult)
+        # Step-boundary sync prevents async queue HBM buildup on 16 GiB v5e chips (~4x speedup)
+        torch.accelerator.synchronize()
         tokens_seen += toks_per_step
         interval_steps += 1
 
         if (step + 1) % args.log_every == 0 or step == start_step:
+            if world_size > 1:
+                dist.all_reduce(step_loss, op=dist.ReduceOp.SUM)
+                step_loss.div_(float(world_size))
             torch.accelerator.synchronize()
-            loss_val = step_loss.item()
-            gn_val = grad_norm.item()
-            now = time.time()
-            dt = now - t_interval
-            tok_s = (interval_steps * toks_per_step) / max(1e-3, dt)
-            elapsed_h = (now - t_start) / 3600.0
-            flops_per_tok = 6 * n_params + 12 * model.cfg.n_layers * model.cfg.d_model * args.seq_len
-            mfu = (flops_per_tok * tok_s) / 918e12 * 100.0
-            rem_steps = args.max_steps - (step + 1)
-            eta_h = (rem_steps * toks_per_step / max(1.0, tok_s)) / 3600.0
-            tpu_tel = query_tpu_telemetry() if ((step + 1) % (args.log_every * 4) == 0 or step == start_step) else {}
-            rec = {
-                "stage": args.stage,
-                "step": step + 1,
-                "tokens_seen_B": round(tokens_seen / 1e9, 4),
-                "loss": round(loss_val, 4),
-                "grad_norm": round(gn_val, 3),
-                "lr_mult": round(lr_mult, 4),
-                "tok_per_sec": round(tok_s, 1),
-                "mfu_pct": round(mfu, 1),
-                "elapsed_h": round(elapsed_h, 3),
-                "eta_h": round(eta_h, 2),
-                **tpu_tel,
-            }
-            hbm_msg = f" | HBM={tpu_tel['tpu/hbm_used_gib']:.2f}/{tpu_tel['tpu/hbm_total_gib']:.2f}GiB ({tpu_tel['tpu/hbm_util_pct']:.1f}%)" if "tpu/hbm_used_gib" in tpu_tel else ""
-            print(
-                f"[{args.stage}] step={step+1:5d}/{args.max_steps} | tok={tokens_seen/1e9:5.3f}B | "
-                f"loss={loss_val:.4f} | gn={gn_val:.2f} | lr_m={lr_mult:.3f} | "
-                f"{tok_s/1e3:5.1f}k tok/s ({mfu:4.1f}% MFU){hbm_msg} | elapsed={elapsed_h:.2f}h | eta={eta_h:.2f}h",
-                flush=True,
-            )
-            with open(args.log_file, "a") as lf:
-                lf.write(json.dumps(rec) + "\n")
-            if wb_run is not None:
-                wb_metrics = {
-                    "train/loss": loss_val,
-                    "train/grad_norm": gn_val,
-                    "train/lr_mult": lr_mult,
-                    "train/muon_lr": args.muon_lr * lr_mult,
-                    "train/adam_lr": args.adam_lr * lr_mult,
-                    "train/tokens_seen_B": tokens_seen / 1e9,
-                    "perf/tok_per_sec": tok_s,
-                    "perf/mfu_pct": mfu,
+            if is_main:
+                loss_val = step_loss.item()
+                gn_val = grad_norm.item()
+                now = time.time()
+                dt = now - t_interval
+                tok_s = (interval_steps * toks_per_step) / max(1e-3, dt)
+                elapsed_h = (now - t_start) / 3600.0
+                flops_per_tok = 6 * n_params + 12 * model.cfg.n_layers * model.cfg.d_model * args.seq_len
+                mfu = (flops_per_tok * tok_s) / peak_bf16_flops * 100.0
+                rem_steps = args.max_steps - (step + 1)
+                eta_h = (rem_steps * toks_per_step / max(1.0, tok_s)) / 3600.0
+                tpu_tel = query_tpu_telemetry() if ((step + 1) % (args.log_every * 4) == 0 or step == start_step) else {}
+                rec = {
+                    "stage": args.stage,
+                    "step": step + 1,
+                    "tokens_seen_B": round(tokens_seen / 1e9, 4),
+                    "loss": round(loss_val, 4),
+                    "grad_norm": round(gn_val, 3),
+                    "lr_mult": round(lr_mult, 4),
+                    "tok_per_sec": round(tok_s, 1),
+                    "mfu_pct": round(mfu, 1),
+                    "elapsed_h": round(elapsed_h, 3),
+                    "eta_h": round(eta_h, 2),
                     **tpu_tel,
                 }
-                wb_run.log(wb_metrics, step=step + 1)
+                hbm_msg = f" | HBM={tpu_tel['tpu/hbm_used_gib']:.2f}/{tpu_tel['tpu/hbm_total_gib']:.2f}GiB ({tpu_tel['tpu/hbm_util_pct']:.1f}%) duty={tpu_tel['tpu/duty_cycle_pct']:.1f}%" if "tpu/hbm_used_gib" in tpu_tel else ""
+                print(
+                    f"[{args.stage}] step={step+1:5d}/{args.max_steps} | tok={tokens_seen/1e9:5.3f}B | "
+                    f"loss={loss_val:.4f} | gn={gn_val:.2f} | lr_m={lr_mult:.3f} | "
+                    f"{tok_s/1e3:6.1f}k tok/s ({mfu:4.1f}% MFU){hbm_msg} | elapsed={elapsed_h:.2f}h | eta={eta_h:.2f}h",
+                    flush=True,
+                )
+                with open(args.log_file, "a") as lf:
+                    lf.write(json.dumps(rec) + "\n")
+                if wb_run is not None:
+                    wb_metrics = {
+                        "train/loss": loss_val,
+                        "train/grad_norm": gn_val,
+                        "train/lr_mult": lr_mult,
+                        "train/muon_lr": args.muon_lr * lr_mult,
+                        "train/adam_lr": args.adam_lr * lr_mult,
+                        "train/tokens_seen_B": tokens_seen / 1e9,
+                        "perf/tok_per_sec": tok_s,
+                        "perf/mfu_pct": mfu,
+                        **tpu_tel,
+                    }
+                    wb_run.log(wb_metrics, step=step + 1)
             t_interval = time.time()
             interval_steps = 0
 
         if (step + 1) % args.eval_every == 0:
             model.eval()
-            val_metrics = evaluate_validation(compiled_eval, args.shards_root, eval_domains, args.batch_size, args.seq_len, device)
-            val_rec = {"stage": args.stage, "event": "eval", "step": step + 1, "tokens_seen_B": round(tokens_seen / 1e9, 4), **val_metrics}
-            print(f"[{args.stage} EVAL] step={step+1} | {val_metrics}", flush=True)
-            with open(args.log_file, "a") as lf:
-                lf.write(json.dumps(val_rec) + "\n")
-            if wb_run is not None:
-                wb_run.log({f"val/{k}": v for k, v in val_metrics.items()}, step=step + 1)
+            val_metrics = evaluate_validation(
+                compiled_eval, args.shards_root, eval_domains, args.batch_size, args.seq_len, device,
+                rank=rank, world_size=world_size,
+            )
+            if is_main:
+                val_rec = {"stage": args.stage, "event": "eval", "step": step + 1, "tokens_seen_B": round(tokens_seen / 1e9, 4), **val_metrics}
+                print(f"[{args.stage} EVAL] step={step+1} | {val_metrics}", flush=True)
+                with open(args.log_file, "a") as lf:
+                    lf.write(json.dumps(val_rec) + "\n")
+                if wb_run is not None:
+                    wb_run.log({f"val/{k}": v for k, v in val_metrics.items()}, step=step + 1)
             t_interval = time.time()
             interval_steps = 0
 
         if (step + 1) % args.save_every == 0:
-            extra = {
-                "stage": args.stage,
-                "step": step + 1,
-                "tokens_seen": tokens_seen,
-                "cursor_state": loader.state_dict(),
-            }
-            save_checkpoint(model, latest_ckpt, extra=extra)
-            save_checkpoint(model, os.path.join(args.out_dir, f"step_{step+1:06d}.pt"), extra=extra)
-            print(f"[{args.stage}] Saved checkpoint at step {step+1}", flush=True)
+            if is_main:
+                extra = {
+                    "stage": args.stage,
+                    "step": step + 1,
+                    "tokens_seen": tokens_seen,
+                    "cursor_state": loader.state_dict(),
+                }
+                save_checkpoint(model, latest_ckpt, extra=extra)
+                save_checkpoint(model, os.path.join(args.out_dir, f"step_{step+1:06d}.pt"), extra=extra)
+                print(f"[{args.stage}] Saved checkpoint at step {step+1}", flush=True)
+            if world_size > 1:
+                dist.barrier()
             t_interval = time.time()
             interval_steps = 0
 
-        if (time.time() - t_start) / 3600.0 >= args.max_hours:
-            print(f"[{args.stage}] Reached max_hours={args.max_hours:.2f}h at step {step+1}. Stopping cleanly.", flush=True)
-            break
+        # Synchronized max_hours check on log boundaries (avoids per-step host-TPU sync!)
+        if (step + 1) % args.log_every == 0:
+            stop_flag = torch.tensor(
+                [1 if (time.time() - t_start) / 3600.0 >= args.max_hours else 0],
+                device=device,
+                dtype=torch.int32,
+            )
+            if world_size > 1:
+                dist.broadcast(stop_flag, src=0)
+            if stop_flag.item() > 0:
+                if is_main:
+                    print(f"[{args.stage}] Reached max_hours={args.max_hours:.2f}h at step {step+1}. Stopping cleanly.", flush=True)
+                break
 
     model.eval()
-    val_metrics = evaluate_validation(compiled_eval, args.shards_root, eval_domains, args.batch_size, args.seq_len, device, eval_batches=32)
+    val_metrics = evaluate_validation(
+        compiled_eval, args.shards_root, eval_domains, args.batch_size, args.seq_len, device,
+        eval_batches=32, rank=rank, world_size=world_size,
+    )
     final_step = step + 1 if args.max_steps > start_step else start_step
-    final_rec = {"stage": args.stage, "event": "final_eval", "step": final_step, "tokens_seen_B": round(tokens_seen / 1e9, 4), **val_metrics}
-    print(f"[{args.stage} FINAL EVAL] step={final_step} | {val_metrics}", flush=True)
-    with open(args.log_file, "a") as lf:
-        lf.write(json.dumps(final_rec) + "\n")
-    if wb_run is not None:
-        wb_run.log({f"val/{k}": v for k, v in val_metrics.items()}, step=final_step)
-        wb_run.finish()
+    if is_main:
+        final_rec = {"stage": args.stage, "event": "final_eval", "step": final_step, "tokens_seen_B": round(tokens_seen / 1e9, 4), **val_metrics}
+        print(f"[{args.stage} FINAL EVAL] step={final_step} | {val_metrics}", flush=True)
+        with open(args.log_file, "a") as lf:
+            lf.write(json.dumps(final_rec) + "\n")
+        if wb_run is not None:
+            wb_run.log({f"val/{k}": v for k, v in val_metrics.items()}, step=final_step)
+            wb_run.finish()
 
-    extra = {
-        "stage": args.stage,
-        "step": final_step,
-        "tokens_seen": tokens_seen,
-        "val_metrics": val_metrics,
-        "cursor_state": loader.state_dict(),
-    }
-    save_checkpoint(model, os.path.join(args.out_dir, "final.pt"), extra=extra)
-    save_checkpoint(model, latest_ckpt, extra=extra)
-    print(f"[{args.stage}] COMPLETE! Saved final.pt ({tokens_seen/1e9:.3f}B tokens, {(time.time()-t_start)/3600:.2f}h)", flush=True)
+        extra = {
+            "stage": args.stage,
+            "step": final_step,
+            "tokens_seen": tokens_seen,
+            "val_metrics": val_metrics,
+            "cursor_state": loader.state_dict(),
+        }
+        save_checkpoint(model, os.path.join(args.out_dir, "final.pt"), extra=extra)
+        save_checkpoint(model, latest_ckpt, extra=extra)
+        print(f"[{args.stage}] COMPLETE! Saved final.pt ({tokens_seen/1e9:.3f}B tokens, {(time.time()-t_start)/3600:.2f}h)", flush=True)
+
+    cleanup_distributed(world_size)
 
 
 if __name__ == "__main__":

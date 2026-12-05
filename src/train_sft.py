@@ -6,6 +6,7 @@ import time
 
 import numpy as np
 import torch
+import torch.distributed as dist
 import torch_tpu
 
 try:
@@ -14,7 +15,14 @@ except ImportError:
     wandb = None
 
 from model import MiniAgentGPT, load_checkpoint, save_checkpoint
-from train_pretrain import query_tpu_telemetry
+from tpu_dist import (
+    broadcast_model,
+    cleanup_distributed,
+    coalesced_all_reduce_grads,
+    get_peak_bf16_flops,
+    init_tpu_distributed,
+    query_tpu_telemetry,
+)
 
 
 def get_cosine_lr_mult(step: int, max_steps: int, warmup_steps: int, min_lr_ratio: float = 0.05) -> float:
@@ -25,20 +33,35 @@ def get_cosine_lr_mult(step: int, max_steps: int, warmup_steps: int, min_lr_rati
 
 
 @torch.no_grad()
-def eval_sft(compiled_eval, val_x: np.ndarray, val_y: np.ndarray, batch_size: int, device: torch.device, max_batches: int = 40) -> float:
+def eval_sft(
+    compiled_eval,
+    val_x: np.ndarray,
+    val_y: np.ndarray,
+    batch_size: int,
+    device: torch.device,
+    max_batches: int = 40,
+    rank: int = 0,
+    world_size: int = 1,
+) -> float:
     n = len(val_x)
     n_batches = min(max_batches, n // batch_size)
     if n_batches == 0:
         return float("nan")
-    losses = []
-    for b in range(n_batches):
+    loss_sum = 0.0
+    n_local = 0
+    for b in range(rank, n_batches, world_size):
         s = b * batch_size
         x = torch.from_numpy(val_x[s : s + batch_size].astype(np.int64)).to(device)
         y = torch.from_numpy(val_y[s : s + batch_size].astype(np.int64)).to(device)
         with torch.amp.autocast("tpu", dtype=torch.bfloat16):
             loss = compiled_eval(x, y)
-        losses.append(loss.item())
-    return float(np.mean(losses))
+        loss_sum += loss.item()
+        n_local += 1
+    if world_size > 1:
+        stats = torch.tensor([loss_sum, float(n_local)], device=device, dtype=torch.float32)
+        dist.all_reduce(stats, op=dist.ReduceOp.SUM)
+        return float((stats[0] / stats[1].clamp(min=1.0)).item())
+    return float(loss_sum / max(1, n_local))
 
 
 def main():
@@ -65,11 +88,17 @@ def main():
     parser.add_argument("--wandb_run_id", type=str, default="miniagent218m_v2_stage3_sft")
     args = parser.parse_args()
 
-    os.makedirs(args.out_dir, exist_ok=True)
-    os.makedirs(os.path.dirname(args.log_file), exist_ok=True)
+    rank, world_size, local_rank, device = init_tpu_distributed()
+    is_main = rank == 0
+
+    if is_main:
+        os.makedirs(args.out_dir, exist_ok=True)
+        os.makedirs(os.path.dirname(args.log_file), exist_ok=True)
+    if world_size > 1:
+        dist.barrier()
+
     torch.manual_seed(args.seed)
     rng = np.random.default_rng(args.seed)
-    device = torch.device("tpu")
 
     train_x = np.load(os.path.join(args.sft_dir, "train_x.npy"), mmap_mode="r")
     train_y = np.load(os.path.join(args.sft_dir, "train_y.npy"), mmap_mode="r")
@@ -77,7 +106,7 @@ def main():
     val_y = np.load(os.path.join(args.sft_dir, "val_y.npy"))
 
     n_seqs, seq_len = train_x.shape
-    seqs_per_step = args.batch_size * args.grad_accum
+    seqs_per_step = args.batch_size * args.grad_accum * world_size
     toks_per_step = seqs_per_step * seq_len
     steps_per_epoch = max(1, n_seqs // seqs_per_step)
     max_steps = args.max_steps if args.max_steps > 0 else max(1, int(round(steps_per_epoch * args.epochs)))
@@ -86,16 +115,18 @@ def main():
     model, _ = load_checkpoint(args.init_from, device, max_seq_len=seq_len)
     model.cfg.ce_chunks = args.ce_chunks
     model.cfg.z_loss_weight = 5e-5
+    broadcast_model(model, world_size)
 
-    print(
-        f"=== Stage 3 SFT | init={args.init_from} | n_seqs={n_seqs:,} (len={seq_len}) | "
-        f"B={args.batch_size} CH={args.ce_chunks} GA={args.grad_accum} ({toks_per_step:,} tok/step) | "
-        f"steps={max_steps} (~{args.epochs:.1f} epochs, {max_steps * toks_per_step / 1e6:.1f}M tok) ===",
-        flush=True,
-    )
+    if is_main:
+        print(
+            f"=== Stage 3 SFT | chips={world_size} | init={args.init_from} | n_seqs={n_seqs:,} (len={seq_len}) | "
+            f"B_per_chip={args.batch_size} CH={args.ce_chunks} GA={args.grad_accum} ({toks_per_step:,} tok/step) | "
+            f"steps={max_steps} (~{args.epochs:.1f} epochs, {max_steps * toks_per_step / 1e6:.1f}M tok) ===",
+            flush=True,
+        )
 
     wb_run = None
-    if wandb is not None and args.wandb_project:
+    if is_main and wandb is not None and args.wandb_project:
         os.makedirs(os.path.expanduser("~/data/miniagent/wandb"), exist_ok=True)
         wb_run = wandb.init(
             project=args.wandb_project,
@@ -104,7 +135,7 @@ def main():
             id=args.wandb_run_id,
             resume="allow",
             dir=os.path.expanduser("~/data/miniagent/wandb"),
-            config=vars(args),
+            config={**vars(args), "world_size": world_size, "toks_per_step": toks_per_step},
         )
         print(f"[W&B] Stage 3 SFT URL: {wb_run.url}", flush=True)
 
@@ -137,6 +168,8 @@ def main():
             p.grad.zero_()
 
     def _clip_grads(clip_max: torch.Tensor) -> torch.Tensor:
+        if world_size > 1:
+            coalesced_all_reduce_grads(all_params, world_size, average=True, use_bf16=True)
         sq_sum = torch.zeros((), device=clip_max.device, dtype=torch.float32)
         for p in all_params:
             sq_sum = sq_sum + p.grad.float().pow(2).sum()
@@ -153,15 +186,16 @@ def main():
     compiled_eval = torch.compile(lambda x, y: model(x, y), backend="tpu", dynamic=False)
 
     model.eval()
-    init_val = eval_sft(compiled_eval, val_x, val_y, args.batch_size, device)
-    print(f"[stage3_sft] step=0 init val_loss={init_val:.4f}", flush=True)
-    with open(args.log_file, "a") as lf:
-        lf.write(json.dumps({"stage": "stage3_sft", "event": "eval", "step": 0, "val_loss": round(init_val, 4)}) + "\n")
-    if wb_run is not None:
-        wb_run.log({"val/sft_loss": init_val}, step=0)
+    init_val = eval_sft(compiled_eval, val_x, val_y, args.batch_size, device, rank=rank, world_size=world_size)
+    if is_main:
+        print(f"[stage3_sft] step=0 init val_loss={init_val:.4f}", flush=True)
+        with open(args.log_file, "a") as lf:
+            lf.write(json.dumps({"stage": "stage3_sft", "event": "eval", "step": 0, "val_loss": round(init_val, 4)}) + "\n")
+        if wb_run is not None:
+            wb_run.log({"val/sft_loss": init_val}, step=0)
 
     best_val = init_val
-    perm = rng.permutation(n_seqs)
+    local_perm = rng.permutation(n_seqs)[rank::world_size]
     cursor = 0
     t_start = time.time()
     t_int = t_start
@@ -173,10 +207,10 @@ def main():
         step_loss = torch.zeros((), device=device, dtype=torch.float32)
 
         for _ in range(args.grad_accum):
-            if cursor + args.batch_size > n_seqs:
-                perm = rng.permutation(n_seqs)
+            if cursor + args.batch_size > len(local_perm):
+                local_perm = rng.permutation(n_seqs)[rank::world_size]
                 cursor = 0
-            idxs = perm[cursor : cursor + args.batch_size]
+            idxs = local_perm[cursor : cursor + args.batch_size]
             cursor += args.batch_size
             x = torch.from_numpy(np.asarray(train_x[idxs], dtype=np.int64)).to(device)
             y = torch.from_numpy(np.asarray(train_y[idxs], dtype=np.int64)).to(device)
@@ -189,76 +223,94 @@ def main():
         lr_t.fill_(args.lr * lr_mult)
         gn = compiled_clip(clip_t)
         compiled_step()
+        torch.accelerator.synchronize()
         int_steps += 1
 
         if (step + 1) % args.log_every == 0 or step == 0:
+            if world_size > 1:
+                dist.all_reduce(step_loss, op=dist.ReduceOp.SUM)
+                step_loss.div_(float(world_size))
             torch.accelerator.synchronize()
-            now = time.time()
-            dt = now - t_int
-            tok_s = (int_steps * toks_per_step) / max(1e-3, dt)
-            tpu_tel = query_tpu_telemetry() if ((step + 1) % (args.log_every * 4) == 0 or step == 0) else {}
-            rec = {
-                "stage": "stage3_sft",
-                "step": step + 1,
-                "epoch": round((step + 1) / steps_per_epoch, 3),
-                "loss": round(step_loss.item(), 4),
-                "grad_norm": round(gn.item(), 3),
-                "lr": round(args.lr * lr_mult, 7),
-                "tok_per_sec": round(tok_s, 1),
-                "elapsed_min": round((now - t_start) / 60.0, 2),
-                **tpu_tel,
-            }
-            print(
-                f"[stage3_sft] step={step+1:4d}/{max_steps} (ep={rec['epoch']:.2f}) | "
-                f"loss={rec['loss']:.4f} | gn={rec['grad_norm']:.2f} | lr={rec['lr']:.2e} | "
-                f"{tok_s/1e3:5.1f}k tok/s | elapsed={rec['elapsed_min']:.1f}m",
-                flush=True,
-            )
-            with open(args.log_file, "a") as lf:
-                lf.write(json.dumps(rec) + "\n")
-            if wb_run is not None:
-                wb_run.log({
-                    "train/sft_loss": rec["loss"],
-                    "train/grad_norm": rec["grad_norm"],
-                    "train/lr": rec["lr"],
-                    "train/epoch": rec["epoch"],
-                    "perf/tok_per_sec": tok_s,
+            if is_main:
+                now = time.time()
+                dt = now - t_int
+                tok_s = (int_steps * toks_per_step) / max(1e-3, dt)
+                tpu_tel = query_tpu_telemetry() if ((step + 1) % (args.log_every * 4) == 0 or step == 0) else {}
+                rec = {
+                    "stage": "stage3_sft",
+                    "step": step + 1,
+                    "epoch": round((step + 1) / steps_per_epoch, 3),
+                    "loss": round(step_loss.item(), 4),
+                    "grad_norm": round(gn.item(), 3),
+                    "lr": round(args.lr * lr_mult, 7),
+                    "tok_per_sec": round(tok_s, 1),
+                    "elapsed_min": round((now - t_start) / 60.0, 2),
                     **tpu_tel,
-                }, step=step + 1)
+                }
+                print(
+                    f"[stage3_sft] step={step+1:4d}/{max_steps} (ep={rec['epoch']:.2f}) | "
+                    f"loss={rec['loss']:.4f} | gn={rec['grad_norm']:.2f} | lr={rec['lr']:.2e} | "
+                    f"{tok_s/1e3:6.1f}k tok/s | elapsed={rec['elapsed_min']:.1f}m",
+                    flush=True,
+                )
+                with open(args.log_file, "a") as lf:
+                    lf.write(json.dumps(rec) + "\n")
+                if wb_run is not None:
+                    wb_run.log({
+                        "train/sft_loss": rec["loss"],
+                        "train/grad_norm": rec["grad_norm"],
+                        "train/lr": rec["lr"],
+                        "train/epoch": rec["epoch"],
+                        "perf/tok_per_sec": tok_s,
+                        **tpu_tel,
+                    }, step=step + 1)
             t_int = time.time()
             int_steps = 0
+
+            stop_flag = torch.tensor(
+                [1 if (time.time() - t_start) / 3600.0 >= args.max_hours else 0],
+                device=device,
+                dtype=torch.int32,
+            )
+            if world_size > 1:
+                dist.broadcast(stop_flag, src=0)
+            if stop_flag.item() > 0:
+                if is_main:
+                    print(f"[stage3_sft] Reached max_hours={args.max_hours}h at step {step+1}. Stopping.", flush=True)
+                break
 
         if (step + 1) % args.eval_every == 0:
             model.eval()
-            vl = eval_sft(compiled_eval, val_x, val_y, args.batch_size, device)
-            print(f"[stage3_sft EVAL] step={step+1} | val_loss={vl:.4f} (best={best_val:.4f})", flush=True)
-            with open(args.log_file, "a") as lf:
-                lf.write(json.dumps({"stage": "stage3_sft", "event": "eval", "step": step + 1, "val_loss": round(vl, 4)}) + "\n")
-            if wb_run is not None:
-                wb_run.log({"val/sft_loss": vl}, step=step + 1)
-            if vl < best_val:
-                best_val = vl
-                save_checkpoint(model, os.path.join(args.out_dir, "best.pt"), extra={"step": step + 1, "val_loss": vl})
-            save_checkpoint(model, os.path.join(args.out_dir, "latest.pt"), extra={"step": step + 1, "val_loss": vl})
+            vl = eval_sft(compiled_eval, val_x, val_y, args.batch_size, device, rank=rank, world_size=world_size)
+            if is_main:
+                print(f"[stage3_sft EVAL] step={step+1} | val_loss={vl:.4f} (best={best_val:.4f})", flush=True)
+                with open(args.log_file, "a") as lf:
+                    lf.write(json.dumps({"stage": "stage3_sft", "event": "eval", "step": step + 1, "val_loss": round(vl, 4)}) + "\n")
+                if wb_run is not None:
+                    wb_run.log({"val/sft_loss": vl}, step=step + 1)
+                if vl < best_val:
+                    best_val = vl
+                    save_checkpoint(model, os.path.join(args.out_dir, "best.pt"), extra={"step": step + 1, "val_loss": vl})
+                save_checkpoint(model, os.path.join(args.out_dir, "latest.pt"), extra={"step": step + 1, "val_loss": vl})
+            if world_size > 1:
+                dist.barrier()
             t_int = time.time()
             int_steps = 0
 
-        if (time.time() - t_start) / 3600.0 >= args.max_hours:
-            print(f"[stage3_sft] Reached max_hours={args.max_hours}h at step {step+1}. Stopping.", flush=True)
-            break
-
     model.eval()
-    final_val = eval_sft(compiled_eval, val_x, val_y, args.batch_size, device, max_batches=60)
-    print(f"[stage3_sft FINAL EVAL] val_loss={final_val:.4f} (best={best_val:.4f})", flush=True)
-    with open(args.log_file, "a") as lf:
-        lf.write(json.dumps({"stage": "stage3_sft", "event": "final_eval", "step": step + 1, "val_loss": round(final_val, 4)}) + "\n")
-    if wb_run is not None:
-        wb_run.log({"val/sft_loss": final_val}, step=step + 1)
-        wb_run.finish()
-    save_checkpoint(model, os.path.join(args.out_dir, "final.pt"), extra={"step": step + 1, "val_loss": final_val})
-    if final_val <= best_val or not os.path.exists(os.path.join(args.out_dir, "best.pt")):
-        save_checkpoint(model, os.path.join(args.out_dir, "best.pt"), extra={"step": step + 1, "val_loss": final_val})
-    print(f"[stage3_sft] COMPLETE in {(time.time()-t_start)/60.0:.1f} min!", flush=True)
+    final_val = eval_sft(compiled_eval, val_x, val_y, args.batch_size, device, max_batches=60, rank=rank, world_size=world_size)
+    if is_main:
+        print(f"[stage3_sft FINAL EVAL] val_loss={final_val:.4f} (best={best_val:.4f})", flush=True)
+        with open(args.log_file, "a") as lf:
+            lf.write(json.dumps({"stage": "stage3_sft", "event": "final_eval", "step": step + 1, "val_loss": round(final_val, 4)}) + "\n")
+        if wb_run is not None:
+            wb_run.log({"val/sft_loss": final_val}, step=step + 1)
+            wb_run.finish()
+        save_checkpoint(model, os.path.join(args.out_dir, "final.pt"), extra={"step": step + 1, "val_loss": final_val})
+        if final_val <= best_val or not os.path.exists(os.path.join(args.out_dir, "best.pt")):
+            save_checkpoint(model, os.path.join(args.out_dir, "best.pt"), extra={"step": step + 1, "val_loss": final_val})
+        print(f"[stage3_sft] COMPLETE in {(time.time()-t_start)/60.0:.1f} min!", flush=True)
+    cleanup_distributed(world_size)
 
 
 if __name__ == "__main__":

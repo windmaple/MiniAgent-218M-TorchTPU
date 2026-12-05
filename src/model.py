@@ -4,6 +4,7 @@ from typing import Optional, Tuple
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint
 
 from config import ModelConfig
 
@@ -170,8 +171,12 @@ class MiniAgentGPT(nn.Module):
         x = self.tok_emb(idx)
         cos = self.cos[:T]
         sin = self.sin[:T]
+        use_ckpt = getattr(self.cfg, "grad_checkpoint", False) and self.training
         for blk in self.blocks:
-            x = blk(x, cos, sin, attn_mask=attn_mask)
+            if use_ckpt:
+                x = checkpoint(blk, x, cos, sin, attn_mask, use_reentrant=False)
+            else:
+                x = blk(x, cos, sin, attn_mask=attn_mask)
         return self.norm(x)
 
     def forward(

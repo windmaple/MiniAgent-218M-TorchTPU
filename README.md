@@ -30,11 +30,41 @@ From-scratch **218M-parameter agentic Transformer** trained end-to-end on a sing
 | **GSM8K CoT (`test[:200]`)** | 4.5% | 7.5% | 7.5% | **8.0%** |
 | **Agentic Benchmark Macro Avg (5 suites)** | 0.6% | 9.9% | 11.3% | **11.5%** |
 
+---
+
+## Multi-Chip Scaling (`v5litepod-8`) & Zero-Sudoku CSP Transfer (`MiniAgent-24L-321M`)
+
+Migrated the full 4-stage pipeline to **8-chip Cloud TPU `v5litepod-8`** (`8 × 16 GiB HBM`, `1,576 TFLOPS BF16` total) with:
+- **Fused In-Graph Gradient `all_reduce`:** Coalesces all gradients into a single BF16 `torch.distributed._functional_collectives.all_reduce` (`17.5 ms` over ICI, zero graph breaks inside `torch.compile`).
+- **8-Way Sharded Muon Newton-Schulz:** Each chip orthogonalizes `1/8` of the 2D hidden matrices and sums updates via a fused `all_reduce`.
+- **Step-Boundary Sync:** Prevents async dispatch queue HBM buildup on `16 GiB` v5e chips (`503.3k tok/s`, `48.2% MFU`, `97.5%` duty cycle for `218M`; `235.9k tok/s`, `99.8%` duty cycle for `24L-321M` with activation checkpointing).
+
+### Zero-Sudoku Transfer Experiment (`MiniAgent-24L-321M`, `17.5h` Total)
+- **Model:** 24 layers, `d_model=1024`, `16` Q / `4` KV heads (GQA), `d_ff=2816` (SwiGLU), activation checkpointing (**`320.92M`** params).
+- **Strict Anti-Contamination:** Filtered out every document containing `"sudoku"` from all web/math/code pre-training corpora; synthetic traces (`1.2B` tok), SFT (`93.4k` packed `T=2048` seqs), and Stage 4 DAPO-GRPO RL (`53` steps × `256` parallel multi-turn rollouts/step) used **6 strictly non-Sudoku CSP environments** (`grid_set_ops` up to 9×9 with irregular non-box groups, `futoshiki`, `kenken`, `graph_coloring`, `skyscrapers`, `minesweeper`). Sudoku was used **only** as the final held-out eval.
+- **4-Stage Pipeline:** Stage 1 Base (`6.34B` tok, `7.5h`, FineWeb-Edu PPL `19.56`) → Stage 2 Mid-train + WSD (`8.83B` cum tok, `3.4h`, FineWeb-Edu PPL `17.28`, Code PPL `1.80`) → Stage 3 SFT (`0.9h`, val loss `0.0028`) → Stage 4 On-Policy CSP RL (`5.1h`, held-out non-Sudoku CSP solve `82.8% → 96.1%`).
+
+### Strictly Held-Out Zero-Shot Sudoku Progression & Fair Comparison vs. Gemma 4 E2B-it
+
+Evaluated on identical held-out Sudoku boards/seeds. For a fair comparison, **Gemma 4 E2B-it** (`5.1B` total / `E2B` effective params) was evaluated with **native thinking (`enable_thinking=True`)**, **native tool calling (`tools=[place]`)**, and a **`6,144`-token per-turn budget** to eliminate truncation (`0–1` truncated episodes per suite):
+
+| Held-Out Sudoku Suite | `stage1_base` | `stage2_midtrain` | `stage3_sft` | **`MiniAgent-321M` (`stage4_grpo`, zero Sudoku, `192` tok/turn)** | **`Gemma 4 E2B-it`** *(native think + tools, `6144` tok/turn)* |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **4×4 Full Play** (`7` blanks) | `62.5%` solve | `92.2%` solve | `100.0%` solve | **`100.0%` solve** (`99.8%` valid, ~`90` tok/turn) | **`100.0%` solve** (`96.6%` valid, `med 528` tok/turn, `0/16` trunc) |
+| **6×6 Full Play** (`10` blanks) | `1.6%` solve | `95.3%` solve | `98.4%` solve | **`98.4%` solve** (`98.5%` valid, ~`100` tok/turn) | `93.8%` solve (`91.8%` valid, `med 1,019` tok/turn, `0/16` trunc) |
+| **9×9 Easy Full Play** (`10` blanks) | `0.0%` solve | `95.0%` solve | `17.5%` solve | **`95.0%` solve** (`96.0%` valid, ~`110` tok/turn) | `87.5%` solve (`94.9%` valid, `med 1,232` tok/turn, `1/16` trunc) |
+| **9×9 Medium Deduce** (`36` blanks) | `50.0%` exact | `60.4%` exact | `58.3%` exact | `63.5%` exact (`78.1%` valid, ~`110` tok/turn) | **`96.9%` exact** (`100.0%` valid, `med 2,011` tok/turn, `1/32` trunc) |
+
+- **Summary:** Despite being **~16× smaller** (total params) and never training on Sudoku, `MiniAgent-321M` matches or edges out zero-truncation **Gemma 4 E2B-it** on all three multi-turn full-play suites (`100%` tie on 4×4, `+4.7%` on 6×6, `+7.5%` on 9×9 Easy) using **6–11× fewer tokens per turn**, while **Gemma 4 E2B-it** wins decisively (`96.9%` vs. `63.5%`) on hard 36-blank 9×9 Medium single-move deduction when allowed ~2,000 thinking tokens per move.
+
 ## Repository Structure (`src/`)
-- `config.py`, `model.py`, `tokenizer_utils.py` — `MiniAgent-218M` architecture, RoPE/GQA/QK-Norm, chunked CE loss, SmolLM2 chat/tool formatting.
+- `config.py`, `model.py`, `tokenizer_utils.py` — `MiniAgent` architecture, RoPE/GQA/QK-Norm, activation checkpointing, chunked CE loss, SmolLM2 chat/tool formatting.
+- `tpu_dist.py`, `launch_tpu.py`, `benchmark_v5e8.py` — 8-chip TorchTPU distributed launcher (`set_tpu_launch_env`), fused BF16 `funcol.all_reduce`, multi-chip `tpu-info` telemetry, and `v5litepod-8` throughput benchmarks.
 - `prepare_pretrain_data.py`, `prepare_sft_data.py`, `prepare_v2_benchmark_sft.py`, `augment_sft_with_envs.py` — Streaming pre-training tokenization and SFT packing pipelines.
-- `train_pretrain.py` — Stage 1 Base Pre-training & Stage 2 Mid-training with Muon+AdamW, WSD schedule, and TPU telemetry/W&B logging.
-- `train_sft.py` — Stage 3 Assistant-masked Agentic SFT.
+- `csp_envs.py`, `prepare_data.py`, `train_grpo_csp.py` — 6 strictly non-Sudoku CSP/grid-deduction environments, `"sudoku"`-filtered data prep, and 8-chip on-policy CSP DAPO-GRPO RL trainer.
+- `sudoku_eval.py`, `eval_gemma4_native.py`, `eval_gemma4_notrunc.py` — Strictly held-out 4-suite Sudoku evaluation harness and zero-truncation Gemma 4 E2B-it native thinking + tool-calling comparison scripts.
+- `train_pretrain.py` — Stage 1 Base Pre-training & Stage 2 Mid-training with 8-way sharded Muon+AdamW, WSD schedule, and TPU telemetry/W&B logging.
+- `train_sft.py` — Stage 3 Assistant-masked Agentic/CSP SFT (multi-chip DDP).
 - `benchmark_envs.py`, `benchmark_rollout.py`, `generation.py`, `train_grpo.py` — Standard open-source RL environments (ALFWorld, BFCL v4 Multi-Turn & Single-Turn, MBPP Sandbox, Countdown-3to4, Reasoning-Gym), dual-bucket static KV-cache TPU generator, and Verified-Only Dr.GRPO + DAPO RL trainer.
 - `eval_suite.py` — Multi-stage evaluation across Val PPL, zero-shot MC benchmarks, GSM8K, BFCL v4 Single-Turn & Multi-Turn, ALFWorld seen/unseen, MBPP, Countdown-3to4, and Reasoning-Gym.
 - `tools_env.py`, `rl_envs.py` — Calculator/tool execution helpers and legacy stateful environment definitions.
