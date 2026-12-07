@@ -55,10 +55,17 @@ class MiniAgentTokenizer:
 
     @staticmethod
     def format_system_prompt(tools: Optional[List[Dict[str, Any]]] = None, custom_system: Optional[str] = None) -> str:
+        base = custom_system.strip() if custom_system else DEFAULT_SYSTEM_PROMPT
         if tools:
             tools_json = json.dumps(tools, ensure_ascii=False, separators=(",", ":"))
-            return TOOL_SYSTEM_TEMPLATE.format(tools_json=tools_json)
-        return custom_system.strip() if custom_system else DEFAULT_SYSTEM_PROMPT
+            return (
+                f"{base}\n\n"
+                f"Available tools:\n<tools>\n{tools_json}\n</tools>\n\n"
+                "When calling a tool, emit a JSON object inside <tool_call></tool_call> tags:\n"
+                "<tool_call>\n{\"name\": \"tool_name\", \"arguments\": {\"arg\": \"value\"}}\n</tool_call>\n"
+                "If no available tool can help or required parameters are missing, reply directly without calling a tool."
+            )
+        return base
 
     def format_chat(
         self,
@@ -75,7 +82,7 @@ class MiniAgentTokenizer:
             role = m["role"]
             content = m["content"]
             if role == "system" and tools and "<tools>" not in content:
-                content = self.format_system_prompt(tools=tools)
+                content = self.format_system_prompt(tools=tools, custom_system=content)
             parts.append(f"{self.IM_START_TOKEN}{role}\n{content}{self.IM_END_TOKEN}\n")
         if add_generation_prompt:
             parts.append(f"{self.IM_START_TOKEN}assistant\n")
@@ -96,7 +103,7 @@ class MiniAgentTokenizer:
         if not has_system:
             full_msgs = [{"role": "system", "content": self.format_system_prompt(tools=tools)}] + full_msgs
         elif tools and "<tools>" not in full_msgs[0]["content"]:
-            full_msgs[0] = {"role": "system", "content": self.format_system_prompt(tools=tools)}
+            full_msgs[0] = {"role": "system", "content": self.format_system_prompt(tools=tools, custom_system=full_msgs[0]["content"])}
 
         nl_ids = self.encode("\n")
 

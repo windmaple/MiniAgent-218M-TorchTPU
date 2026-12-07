@@ -172,8 +172,9 @@ class MiniAgentGPT(nn.Module):
         cos = self.cos[:T]
         sin = self.sin[:T]
         use_ckpt = getattr(self.cfg, "grad_checkpoint", False) and self.training
-        for blk in self.blocks:
-            if use_ckpt:
+        ckpt_every = max(1, int(getattr(self.cfg, "grad_checkpoint_every", 1)))
+        for i, blk in enumerate(self.blocks):
+            if use_ckpt and (i % ckpt_every == 0):
                 x = checkpoint(blk, x, cos, sin, attn_mask, use_reentrant=False)
             else:
                 x = blk(x, cos, sin, attn_mask=attn_mask)
@@ -269,7 +270,8 @@ class MiniAgentGPT(nn.Module):
             new_ks.append(nk)
             new_vs.append(nv)
         x = self.norm(x)
-        logits = F.linear(x, self.output_weight)
+        # Only project the last token during KV-cache prefill/decode (saves >5 GiB HBM at B=32, P=1664!)
+        logits = F.linear(x[:, -1:, :], self.output_weight)
         return logits, torch.stack(new_ks, dim=0), torch.stack(new_vs, dim=0)
 
 

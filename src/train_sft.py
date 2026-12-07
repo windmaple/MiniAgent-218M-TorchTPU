@@ -86,6 +86,7 @@ def main():
     parser.add_argument("--wandb_project", type=str, default="miniagent-218m-torchtpu")
     parser.add_argument("--wandb_group", type=str, default="miniagent-218m-v2")
     parser.add_argument("--wandb_run_id", type=str, default="miniagent218m_v2_stage3_sft")
+    parser.add_argument("--wandb_dir", type=str, default=os.path.expanduser("~/data/general_agent/wandb"))
     args = parser.parse_args()
 
     rank, world_size, local_rank, device = init_tpu_distributed()
@@ -112,7 +113,7 @@ def main():
     max_steps = args.max_steps if args.max_steps > 0 else max(1, int(round(steps_per_epoch * args.epochs)))
     warmup_steps = max(20, int(0.05 * max_steps))
 
-    model, _ = load_checkpoint(args.init_from, device, max_seq_len=seq_len)
+    model, _ = load_checkpoint(args.init_from, device, max_seq_len=max(3072, seq_len))
     model.cfg.ce_chunks = args.ce_chunks
     model.cfg.z_loss_weight = 5e-5
     broadcast_model(model, world_size)
@@ -127,14 +128,14 @@ def main():
 
     wb_run = None
     if is_main and wandb is not None and args.wandb_project:
-        os.makedirs(os.path.expanduser("~/data/miniagent/wandb"), exist_ok=True)
+        os.makedirs(args.wandb_dir, exist_ok=True)
         wb_run = wandb.init(
             project=args.wandb_project,
             group=args.wandb_group,
             name="stage3_sft",
             id=args.wandb_run_id,
             resume="allow",
-            dir=os.path.expanduser("~/data/miniagent/wandb"),
+            dir=args.wandb_dir,
             config={**vars(args), "world_size": world_size, "toks_per_step": toks_per_step},
         )
         print(f"[W&B] Stage 3 SFT URL: {wb_run.url}", flush=True)

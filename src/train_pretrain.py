@@ -375,10 +375,16 @@ def main():
     parser.add_argument("--save_every", type=int, default=2000)
     parser.add_argument("--max_hours", type=float, default=6.0)
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--n_layers", type=int, default=0, help="Override ModelConfig.n_layers if > 0")
+    parser.add_argument("--d_model", type=int, default=0, help="Override ModelConfig.d_model if > 0")
+    parser.add_argument("--d_ff", type=int, default=0, help="Override ModelConfig.d_ff if > 0")
+    parser.add_argument("--grad_checkpoint_every", type=int, default=1)
+    parser.add_argument("--max_seq_len_cfg", type=int, default=3072)
     parser.add_argument("--wandb_project", type=str, default="miniagent-218m-torchtpu")
     parser.add_argument("--wandb_group", type=str, default="miniagent-218m-v1")
     parser.add_argument("--wandb_run_id", type=str, default="")
     parser.add_argument("--wandb_resume", type=str, default="allow")
+    parser.add_argument("--wandb_dir", type=str, default=os.path.expanduser("~/data/general_agent/wandb"))
     args = parser.parse_args()
 
     rank, world_size, local_rank, device = init_tpu_distributed()
@@ -398,22 +404,33 @@ def main():
     tokens_seen = 0
     latest_ckpt = os.path.join(args.out_dir, "latest.pt")
 
+    max_cfg_len = max(args.max_seq_len_cfg, args.seq_len)
     if args.resume and os.path.exists(latest_ckpt):
         if is_main:
             print(f"Resuming {args.stage} from {latest_ckpt}", flush=True)
-        model, extra = load_checkpoint(latest_ckpt, device, max_seq_len=max(2048, args.seq_len))
+        model, extra = load_checkpoint(latest_ckpt, device, max_seq_len=max_cfg_len)
         model.cfg.ce_chunks = args.ce_chunks
+        model.cfg.grad_checkpoint_every = args.grad_checkpoint_every
         start_step = extra.get("step", 0)
         tokens_seen = extra.get("tokens_seen", 0)
         cursor_state = extra.get("cursor_state", None)
     elif args.init_from:
         if is_main:
             print(f"Initializing {args.stage} weights from {args.init_from}", flush=True)
-        model, extra = load_checkpoint(args.init_from, device, max_seq_len=max(2048, args.seq_len))
+        model, extra = load_checkpoint(args.init_from, device, max_seq_len=max_cfg_len)
         model.cfg.ce_chunks = args.ce_chunks
+        model.cfg.grad_checkpoint_every = args.grad_checkpoint_every
         tokens_seen = extra.get("tokens_seen", 0)
     else:
-        cfg = ModelConfig(max_seq_len=max(2048, args.seq_len), ce_chunks=args.ce_chunks)
+        cfg_kw = dict(max_seq_len=max_cfg_len, ce_chunks=args.ce_chunks, grad_checkpoint_every=args.grad_checkpoint_every)
+        if args.n_layers > 0:
+            cfg_kw["n_layers"] = args.n_layers
+        if args.d_model > 0:
+            cfg_kw["d_model"] = args.d_model
+            cfg_kw["n_heads"] = args.d_model // 64
+        if args.d_ff > 0:
+            cfg_kw["d_ff"] = args.d_ff
+        cfg = ModelConfig(**cfg_kw)
         model = MiniAgentGPT(cfg).to(device)
 
     broadcast_model(model, world_size)
@@ -438,7 +455,7 @@ def main():
             project=args.wandb_project,
             group=args.wandb_group,
             name=args.stage,
-            dir=os.path.expanduser("~/data/miniagent/wandb"),
+            dir=args.wandb_dir,
             config={
                 **model.cfg.to_dict(),
                 "stage": args.stage,
@@ -457,7 +474,7 @@ def main():
         if args.wandb_run_id:
             wb_kwargs["id"] = args.wandb_run_id
             wb_kwargs["resume"] = args.wandb_resume
-        os.makedirs(os.path.expanduser("~/data/miniagent/wandb"), exist_ok=True)
+        os.makedirs(args.wandb_dir, exist_ok=True)
         wb_run = wandb.init(**wb_kwargs)
         print(f"[W&B] Tracking run: {wb_run.url}", flush=True)
 
@@ -489,7 +506,7 @@ def main():
     t_start = time.time()
     t_interval = t_start
     interval_steps = 0
-    eval_domains = [d for d in ["fineweb_edu", "cosmopedia", "finemath", "code"] if os.path.exists(os.path.join(args.shards_root, d, "val.bin"))]
+    eval_domains = [d for d in ["fineweb_edu", "cosmopedia", "finemath", "code", "synthetic_general", "synthetic_csp"] if os.path.exists(os.path.join(args.shards_root, d, "val.bin"))]
 
     step = start_step
     for step in range(start_step, args.max_steps):
