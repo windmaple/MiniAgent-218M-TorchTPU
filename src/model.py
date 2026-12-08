@@ -171,8 +171,8 @@ class MiniAgentGPT(nn.Module):
         x = self.tok_emb(idx)
         cos = self.cos[:T]
         sin = self.sin[:T]
-        use_ckpt = getattr(self.cfg, "grad_checkpoint", False) and self.training
-        ckpt_every = max(1, int(getattr(self.cfg, "grad_checkpoint_every", 1)))
+        ckpt_every = int(getattr(self.cfg, "grad_checkpoint_every", 1))
+        use_ckpt = getattr(self.cfg, "grad_checkpoint", False) and self.training and ckpt_every > 0
         for i, blk in enumerate(self.blocks):
             if use_ckpt and (i % ckpt_every == 0):
                 x = checkpoint(blk, x, cos, sin, attn_mask, use_reentrant=False)

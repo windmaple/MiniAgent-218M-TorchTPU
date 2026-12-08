@@ -144,7 +144,7 @@ def build_trajectory_tensor(
         content = m["content"]
         if role == "system" and tools and not sys_added:
             sys_added = True
-            content = content + "\n\nAvailable tools:\n" + json.dumps(tools, ensure_ascii=False)
+            content = tok.format_system_prompt(tools=tools, custom_system=content)
         h_ids = tok.encode(f"<|im_start|>{role}\n")
         b_ids = tok.encode(content)
         t_ids = tok.encode("<|im_end|>\n")
@@ -203,9 +203,10 @@ def main():
     parser.add_argument("--save_every", type=int, default=40)
     parser.add_argument("--max_hours", type=float, default=3.2)
     parser.add_argument("--seed", type=int, default=777)
-    parser.add_argument("--wandb_project", type=str, default="miniagent-321m-sudoku-transfer")
-    parser.add_argument("--wandb_group", type=str, default="miniagent-321m-v5e8")
-    parser.add_argument("--wandb_run_id", type=str, default="miniagent321m_v5e8_stage4_grpo")
+    parser.add_argument("--wandb_project", type=str, default="miniagent-218m-sudoku-clean")
+    parser.add_argument("--wandb_group", type=str, default="miniagent-218m-v5e8")
+    parser.add_argument("--wandb_run_id", type=str, default="miniagent218m_v5e8_stage4_grpo")
+    parser.add_argument("--wandb_dir", type=str, default=os.path.expanduser("~/data/sudoku_218m/wandb"))
     args = parser.parse_args()
 
     rank, world_size, local_rank, device = init_tpu_distributed()
@@ -235,19 +236,21 @@ def main():
 
     wb_run = None
     if is_main and wandb is not None and args.wandb_project:
-        os.makedirs(os.path.expanduser("~/data/sudoku_project/wandb"), exist_ok=True)
+        os.makedirs(args.wandb_dir, exist_ok=True)
         wb_run = wandb.init(
             project=args.wandb_project,
             group=args.wandb_group,
             name="stage4_grpo_csp",
             id=args.wandb_run_id,
             resume="allow",
-            dir=os.path.expanduser("~/data/sudoku_project/wandb"),
+            dir=args.wandb_dir,
             config={**vars(args), "world_size": world_size},
         )
         print(f"[W&B] Stage 4 GRPO URL: {wb_run.url}", flush=True)
 
     policy, _ = load_checkpoint(args.init_from, device, max_seq_len=2048)
+    policy.cfg.grad_checkpoint = True
+    policy.cfg.grad_checkpoint_every = 1
     ref_model, _ = load_checkpoint(args.init_from, device, max_seq_len=2048)
     ref_model = ref_model.to(torch.bfloat16).eval()
     for p in ref_model.parameters():
@@ -300,20 +303,23 @@ def main():
         lambda x, y: ref_model.compute_per_token_logprobs(x, y, chunks=lp_chunks), backend="tpu", dynamic=False
     )
 
-    # Balanced non-Sudoku CSP curriculum (heavy on grid_set_ops up to 9x9 + futoshiki + kenken + graph_coloring!)
+    # Balanced non-Sudoku CSP curriculum (dense + sparse 9x9 grid_set_ops + futoshiki + kenken + graph_coloring!)
     step_plan = [
-        "grid_set_ops", "grid_set_ops", "grid_set_ops", "grid_set_ops", "grid_set_ops", "grid_set_ops",
-        "futoshiki", "futoshiki", "futoshiki",
-        "kenken", "kenken", "kenken",
+        "grid_set_ops", "grid_set_ops", "grid_set_ops", "grid_set_ops",
+        "grid_set_ops_sparse", "grid_set_ops_sparse", "grid_set_ops_sparse", "grid_set_ops_sparse",
+        "futoshiki", "futoshiki",
+        "kenken", "kenken",
         "graph_coloring", "graph_coloring",
         "skyscrapers",
         "minesweeper",
     ]
 
-    # Strictly disjoint held-out non-Sudoku CSP validation suite (128 episodes, 16 per chip!)
+    # Strictly disjoint held-out non-Sudoku CSP validation suite (160 episodes, 20 per chip!)
     val_specs = []
     for k in range(32):
         val_specs.append({"family": "grid_set_ops", "seed": 90_000_000 + k, "difficulty": "medium"})
+    for k in range(32):
+        val_specs.append({"family": "grid_set_ops_sparse", "seed": 96_000_000 + k, "difficulty": "medium"})
     for k in range(24):
         val_specs.append({"family": "futoshiki", "seed": 91_000_000 + k, "difficulty": "medium"})
     for k in range(24):

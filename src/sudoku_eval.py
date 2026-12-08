@@ -214,6 +214,7 @@ def eval_sudoku_suite(
     n_blanks: int,
     base_seed: int,
     max_turns: int,
+    max_new_tokens: int,
     rank: int,
     world_size: int,
 ) -> Dict[str, float]:
@@ -227,6 +228,7 @@ def eval_sudoku_suite(
             "solved": False,
             "format_ok": 0,
             "turns": 0,
+            "turn_toks": [],
         }
         for e in envs
     ]
@@ -235,14 +237,17 @@ def eval_sudoku_suite(
         active = [i for i, st in enumerate(states) if not st["done"]]
         if not active:
             break
-        prompts = [
-            tok.encode(tok.format_chat(states[i]["messages"], tools=SUDOKU_TOOL_SCHEMA, add_generation_prompt=True))
-            for i in active
-        ]
-        gens = generator.generate_many(prompts, max_new_tokens=192, temperature=0.0)
+        prompts = []
+        for i in active:
+            msgs = states[i]["messages"]
+            if len(msgs) > 14:
+                msgs = msgs[:2] + msgs[-12:]
+            prompts.append(tok.encode(tok.format_chat(msgs, tools=SUDOKU_TOOL_SCHEMA, add_generation_prompt=True)))
+        gens = generator.generate_many(prompts, max_new_tokens=max_new_tokens, temperature=0.0)
         for i, g_ids in zip(active, gens):
             st = states[i]
             st["turns"] += 1
+            st["turn_toks"].append(len(g_ids))
             clean = [t for t in g_ids if t not in (tok.im_end_id, tok.eot_id)]
             txt = tok.decode(clean, skip_special_tokens=False).strip()
             st["messages"].append({"role": "assistant", "content": txt})
@@ -268,6 +273,7 @@ def eval_sudoku_suite(
             "exact_first_move": 1.0 if st["env"].exact_moves >= 1 else 0.0,
             "valid_first_move": 1.0 if st["env"].valid_moves >= 1 else 0.0,
             "format_rate": st["format_ok"] / max(1, st["turns"]),
+            "turn_toks": st["turn_toks"],
         }
         for st in states
     ]
@@ -281,6 +287,7 @@ def eval_sudoku_suite(
 
     tot_v = sum(r["valid_moves"] for r in all_recs)
     tot_inv = sum(r["invalid_moves"] for r in all_recs)
+    toks_all = [t for r in all_recs for t in r["turn_toks"]]
     return {
         "n": len(all_recs),
         "solve_rate_pct": round(float(np.mean([r["solved"] for r in all_recs])) * 100.0, 2),
@@ -288,6 +295,7 @@ def eval_sudoku_suite(
         "valid_move_rate_pct": round(tot_v / max(1, tot_v + tot_inv) * 100.0, 2),
         "exact_first_move_pct": round(float(np.mean([r["exact_first_move"] for r in all_recs])) * 100.0, 2),
         "format_rate_pct": round(float(np.mean([r["format_rate"] for r in all_recs])) * 100.0, 2),
+        "med_toks_per_turn": int(np.median(toks_all)) if toks_all else 0,
     }
 
 
@@ -296,6 +304,8 @@ def main():
     parser.add_argument("--ckpt", type=str, required=True)
     parser.add_argument("--label", type=str, required=True)
     parser.add_argument("--out_json", type=str, required=True)
+    parser.add_argument("--prefill_len", type=int, default=1664)
+    parser.add_argument("--max_new_tokens", type=int, default=256)
     args = parser.parse_args()
 
     rank, world_size, local_rank, device = init_tpu_distributed()
@@ -305,7 +315,7 @@ def main():
     model.eval()
 
     generator = BatchedTPUGenerator(
-        model, device=device, batch_size=16, prefill_len=1344, max_new_tokens=192, small_batch_size=8
+        model, device=device, batch_size=16, prefill_len=args.prefill_len, max_new_tokens=args.max_new_tokens, small_batch_size=8
     )
 
     t0 = time.time()
@@ -317,7 +327,7 @@ def main():
         ("sudoku_9x9_deduce_med", 3, 3, 96, 36, 40000, 1),
     ]
     for name, br, bc, n_puz, n_blk, seed, mturns in suites:
-        res = eval_sudoku_suite(generator, tok, br, bc, n_puz, n_blk, seed, mturns, rank, world_size)
+        res = eval_sudoku_suite(generator, tok, br, bc, n_puz, n_blk, seed, mturns, args.max_new_tokens, rank, world_size)
         results[name] = res
         if is_main:
             print(f"[SUDOKU EVAL | {args.label}] {name}: {res}", flush=True)

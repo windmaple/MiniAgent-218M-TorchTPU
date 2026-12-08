@@ -837,6 +837,138 @@ class GridSetOpsEnv:
         return r + 1, c + 1, val, reason
 
 
+class GridSetOpsSparseEnv(GridSetOpsEnv):
+    """Sparse 6x6 & 9x9 Colored-Group Grid CSP (24..46 blanks on 9x9, strictly non-Sudoku irregular groups!).
+
+    Teaches scanning sparse boards, skipping multi-candidate empty cells, and locking onto
+    a 100%-forced naked single (or hidden single) before calling `place`.
+    """
+    name = "grid_set_ops_sparse"
+
+    def __init__(self, n: int, seed: int, n_blanks: Optional[int] = None, single_move: bool = False):
+        self.n = n
+        self.rng = random.Random(seed)
+        self.single_move = single_move
+        self.solution = _random_latin(n, self.rng)
+
+        # Build strictly non-box irregular groups (1 cell of each value per group, randomized)
+        by_val: Dict[int, List[Tuple[int, int]]] = {v: [] for v in range(1, n + 1)}
+        for r in range(n):
+            for c in range(n):
+                by_val[self.solution[r][c]].append((r, c))
+        for v in range(1, n + 1):
+            self.rng.shuffle(by_val[v])
+        self.groups: List[List[Tuple[int, int]]] = []
+        self.cell_to_group: Dict[Tuple[int, int], int] = {}
+        for g_idx in range(n):
+            cells = sorted(by_val[v][g_idx] for v in range(1, n + 1))
+            self.groups.append(cells)
+            for cell in cells:
+                self.cell_to_group[cell] = g_idx
+
+        if n_blanks is None:
+            n_blanks = self.rng.randint(14, 22) if n == 6 else self.rng.randint(24, 44)
+
+        self.board = [row[:] for row in self.solution]
+        cells = [(r, c) for r in range(n) for c in range(n)]
+        self.rng.shuffle(cells)
+        blanked = 0
+        # Phase 1: peel uniquely forced cells first
+        for r, c in cells:
+            if blanked >= n_blanks:
+                break
+            saved = self.board[r][c]
+            self.board[r][c] = 0
+            if len(self.get_candidates(r, c)) == 1:
+                blanked += 1
+            else:
+                self.board[r][c] = saved
+        # Phase 2: peel additional cells while guaranteeing >=1 naked single exists on the board
+        if blanked < n_blanks:
+            for r, c in cells:
+                if blanked >= n_blanks:
+                    break
+                if self.board[r][c] != 0:
+                    saved = self.board[r][c]
+                    self.board[r][c] = 0
+                    if any(
+                        len(self.get_candidates(rr, cc)) == 1
+                        for rr in range(n) for cc in range(n)
+                        if self.board[rr][cc] == 0
+                    ):
+                        blanked += 1
+                    else:
+                        self.board[r][c] = saved
+        if blanked == 0:
+            r, c = cells[0]
+            self.board[r][c] = 0
+            blanked = 1
+        self.n_blanks = blanked
+        self.max_turns = 1 if single_move else min(10, blanked + 2)
+        self.invalid_moves = 0
+        self.valid_moves = 0
+        self.exact_moves = 0
+
+    def step(self, args: Dict[str, Any]) -> Tuple[Dict[str, Any], bool]:
+        resp, solved = super().step(args)
+        if resp.get("ok"):
+            r, c, v = int(args["row"]) - 1, int(args["col"]) - 1, int(args["value"])
+            if v == self.solution[r][c]:
+                self.exact_moves += 1
+            if self.single_move:
+                # Single-move sparse deduction succeeds iff the exact forced digit was placed
+                is_exact = (v == self.solution[r][c])
+                resp["solved"] = is_exact
+                return resp, is_exact
+        return resp, solved
+
+    def expert_next_move(self) -> Optional[Tuple[int, int, int, str]]:
+        empties = [(r, c) for r in range(self.n) for c in range(self.n) if self.board[r][c] == 0]
+        if not empties:
+            return None
+        cand_map = {(r, c): self.get_candidates(r, c) for r, c in empties}
+        singles = [(r, c) for (r, c), cs in cand_map.items() if len(cs) == 1]
+        ambig = [(r, c) for (r, c), cs in cand_map.items() if 2 <= len(cs) <= 3]
+
+        skip_notes = []
+        if ambig and self.rng.random() < 0.75:
+            self.rng.shuffle(ambig)
+            for ar, ac in ambig[: self.rng.choice([1, 2])]:
+                skip_notes.append(f"Scan (R{ar+1},C{ac+1}): candidates {cand_map[(ar, ac)]} (>1, skip).")
+
+        if singles:
+            r, c = self.rng.choice(singles)
+            g_idx = self.cell_to_group[(r, c)]
+            row_u = sorted(x for x in self.board[r] if x > 0)
+            col_u = sorted(self.board[i][c] for i in range(self.n) if self.board[i][c] > 0)
+            grp_u = sorted(self.board[gr][gc] for gr, gc in self.groups[g_idx] if self.board[gr][gc] > 0)
+            val = self.solution[r][c]
+            prefix = (" ".join(skip_notes) + " ") if skip_notes else ""
+            reason = (
+                f"{prefix}Target forced cell (R{r+1},C{c+1}) in Group {g_idx+1}. "
+                f"Row {r+1} used={row_u}; Col {c+1} used={col_u}; Group {g_idx+1} used={grp_u}. "
+                f"Union leaves single candidate [{val}]. Therefore (R{r+1},C{c+1}) = {val}."
+            )
+            return r + 1, c + 1, val, reason
+
+        # Fallback: hidden single in any row/col/group
+        for r in range(self.n):
+            for v in range(1, self.n + 1):
+                if v in self.board[r]:
+                    continue
+                spots = [c for c in range(self.n) if self.board[r][c] == 0 and v in cand_map[(r, c)]]
+                if len(spots) == 1:
+                    c = spots[0]
+                    prefix = (" ".join(skip_notes) + " ") if skip_notes else ""
+                    reason = (
+                        f"{prefix}Hidden single in Row {r+1}: digit {v} can only fit at (R{r+1},C{c+1}) "
+                        f"because all other empty cells in Row {r+1} are blocked by Col/Group. Place {v} at (R{r+1},C{c+1})."
+                    )
+                    return r + 1, c + 1, v, reason
+
+        return super().expert_next_move()
+
+
 # ============================================================
 # 6. Minesweeper Local 3x3 Neighborhood Deduction
 # ============================================================
@@ -956,7 +1088,7 @@ class MinesweeperEnv:
 # Factory for All Non-Sudoku CSP Environments
 # ============================================================
 
-CSP_ENV_FAMILIES = ["futoshiki", "kenken", "graph_coloring", "skyscrapers", "grid_set_ops", "minesweeper"]
+CSP_ENV_FAMILIES = ["futoshiki", "kenken", "graph_coloring", "skyscrapers", "grid_set_ops", "grid_set_ops_sparse", "minesweeper"]
 
 
 def make_csp_env(family: str, seed: int, difficulty: str = "medium"):
@@ -983,6 +1115,12 @@ def make_csp_env(family: str, seed: int, difficulty: str = "medium"):
         n = rng.choice([4, 5, 6, 7, 8, 9, 9])
         blanks = rng.randint(5, 12)
         return GridSetOpsEnv(n=n, seed=seed, n_blanks=blanks)
+    elif family == "grid_set_ops_sparse":
+        # Sparse 6x6 & 9x9 non-Sudoku irregular-group deduction (24..44 blanks on 9x9!)
+        n = rng.choice([6, 9, 9, 9])
+        blanks = rng.randint(14, 22) if n == 6 else rng.randint(24, 44)
+        single = (rng.random() < 0.65)
+        return GridSetOpsSparseEnv(n=n, seed=seed, n_blanks=blanks, single_move=single)
     elif family == "minesweeper":
         n = rng.choice([5, 6, 7])
         return MinesweeperEnv(n=n, seed=seed)

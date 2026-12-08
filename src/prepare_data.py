@@ -25,7 +25,7 @@ from csp_envs import (
 from tokenizer_utils import MiniAgentTokenizer
 
 SHARD_SIZE = 100_000_000  # 100M tokens per shard (200 MB uint16)
-BASE_DIR = os.path.expanduser("~/data/sudoku_project")
+BASE_DIR = os.path.expanduser("~/data/sudoku_218m")
 SHARDS_DIR = os.path.join(BASE_DIR, "shards")
 SFT_DIR = os.path.join(BASE_DIR, "sft")
 
@@ -291,14 +291,15 @@ def _gen_synthetic_csp_shard(args):
     eot = tok.eot_id
     rng = random.Random(base_seed + shard_idx * 1_000_003)
 
-    # Weight grid_set_ops (up to 9x9!) and futoshiki/kenken/graph_coloring heavily
+    # Weight grid_set_ops (4x4..9x9) + grid_set_ops_sparse (6x6 & 9x9, 24..44 blanks) heavily!
     weights = {
-        "grid_set_ops": 0.34,
-        "futoshiki": 0.18,
-        "kenken": 0.18,
-        "graph_coloring": 0.14,
-        "skyscrapers": 0.08,
-        "minesweeper": 0.08,
+        "grid_set_ops": 0.26,
+        "grid_set_ops_sparse": 0.24,
+        "futoshiki": 0.14,
+        "kenken": 0.14,
+        "graph_coloring": 0.10,
+        "skyscrapers": 0.06,
+        "minesweeper": 0.06,
     }
     fams = list(weights.keys())
     probs = [weights[f] for f in fams]
@@ -372,12 +373,13 @@ def _gen_sft_chunk(args):
     rng = random.Random(base_seed + chunk_id * 99991)
 
     weights = {
-        "grid_set_ops": 0.36,
-        "futoshiki": 0.18,
-        "kenken": 0.18,
-        "graph_coloring": 0.14,
-        "skyscrapers": 0.07,
-        "minesweeper": 0.07,
+        "grid_set_ops": 0.26,
+        "grid_set_ops_sparse": 0.26,
+        "futoshiki": 0.14,
+        "kenken": 0.14,
+        "graph_coloring": 0.08,
+        "skyscrapers": 0.06,
+        "minesweeper": 0.06,
     }
     fams = list(weights.keys())
     probs = [weights[f] for f in fams]
@@ -396,7 +398,7 @@ def _gen_sft_chunk(args):
         seed = rng.randint(1, 2_000_000_000)
         msgs, tools = _generate_csp_trajectory_messages(fam, seed, include_error_recovery=(rng.random() < 0.22))
 
-        # Tokenize message by message to create exact assistant-only mask!
+        # Tokenize message by message to create exact assistant-only mask with UNIFIED <tools> formatting!
         ep_ids: List[int] = []
         ep_mask: List[bool] = []
         sys_added = False
@@ -405,8 +407,7 @@ def _gen_sft_chunk(args):
             content = m["content"]
             if role == "system" and tools and not sys_added:
                 sys_added = True
-                tool_block = "\n\nAvailable tools:\n" + json.dumps(tools, ensure_ascii=False)
-                content = content + tool_block
+                content = tok.format_system_prompt(tools=tools, custom_system=content)
             header_ids = tok.encode(f"<|im_start|>{role}\n")
             body_ids = tok.encode(content)
             tail_ids = tok.encode("<|im_end|>\n")
@@ -494,18 +495,26 @@ def run_web_domain(spec):
 
 
 def main():
+    global BASE_DIR, SHARDS_DIR, SFT_DIR
     parser = argparse.ArgumentParser()
     parser.add_argument("--only", type=str, default="all", choices=["all", "web", "csp", "sft"])
+    parser.add_argument("--base_dir", type=str, default=BASE_DIR)
+    parser.add_argument("--n_csp_shards", type=int, default=20, help="Number of 100M-token synthetic CSP shards")
+    parser.add_argument("--n_sft_episodes", type=int, default=120_000)
     args = parser.parse_args()
+
+    BASE_DIR = os.path.expanduser(args.base_dir)
+    SHARDS_DIR = os.path.join(BASE_DIR, "shards")
+    SFT_DIR = os.path.join(BASE_DIR, "sft")
 
     # Pre-download tokenizer once
     MiniAgentTokenizer()
 
     if args.only in ("all", "csp"):
-        build_synthetic_csp_shards(n_train_shards=12, val_tokens=10_000_000)
+        build_synthetic_csp_shards(n_train_shards=args.n_csp_shards, val_tokens=10_000_000)
 
     if args.only in ("all", "sft"):
-        build_sft_dataset(n_train_episodes=100_000, n_val_episodes=2_000, seq_len=2048)
+        build_sft_dataset(n_train_episodes=args.n_sft_episodes, n_val_episodes=2_500, seq_len=2048)
 
     if args.only in ("all", "web"):
         specs = [
