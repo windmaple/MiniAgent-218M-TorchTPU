@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Parallel data preparation for MiniAgent-24L-189M (Zero-Sudoku anti-contamination).
+"""Parallel data preparation for MiniAgent-218M (Zero-Sudoku anti-contamination).
 
-Outputs everything under ~/data/sudoku_project/:
+Outputs everything under ~/data/sudoku_218m/:
   - shards/{fineweb_edu,cosmopedia,finemath,code,synthetic_csp}/train_*.bin + val.bin
   - sft/{train_x,train_y,val_x,val_y}.npy (packed 2048-token assistant-masked SFT)
 """

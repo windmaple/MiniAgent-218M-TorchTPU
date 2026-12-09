@@ -1,16 +1,9 @@
 __pycache__/
 *.py[cod]
-*.so
+*$py.class
 .DS_Store
 *.pt
-*.pth
 *.bin
 *.npy
-*.npz
 wandb/
 logs/
-checkpoints/
-data/
-cache/
-tmp/
-.env

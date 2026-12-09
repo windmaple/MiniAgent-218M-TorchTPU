@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Stage 4: Pure On-Policy Multi-Turn DAPO-GRPO RL on Non-Sudoku CSP Environments (8x TPU v5e).
+"""Stage 4: Pure On-Policy Multi-Turn GRPO RL on Non-Sudoku CSP Environments (8x TPU v5e).
 
 Strictly excludes Sudoku! Trains on interactive multi-turn play across:
-  futoshiki, kenken, graph_coloring, skyscrapers, grid_set_ops (4x4..9x9), minesweeper.
+  futoshiki, kenken, graph_coloring, skyscrapers, grid_set_ops (4x4..9x9), grid_set_ops_sparse (6x6..9x9), minesweeper.
 """
 import argparse
 import json
@@ -182,8 +182,8 @@ def build_trajectory_tensor(
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--init_from", type=str, required=True)
-    parser.add_argument("--out_dir", type=str, default=os.path.expanduser("~/data/sudoku_project/checkpoints/stage4_grpo"))
-    parser.add_argument("--log_file", type=str, default=os.path.expanduser("~/data/sudoku_project/logs/stage4_grpo.jsonl"))
+    parser.add_argument("--out_dir", type=str, default=os.path.expanduser("~/data/sudoku_218m/checkpoints/stage4_grpo"))
+    parser.add_argument("--log_file", type=str, default=os.path.expanduser("~/data/sudoku_218m/logs/stage4_grpo.jsonl"))
     parser.add_argument("--grpo_steps", type=int, default=200)
     parser.add_argument("--prompts_per_step", type=int, default=32)
     parser.add_argument("--group_size", type=int, default=8)
@@ -227,7 +227,7 @@ def main():
 
     if is_main:
         print(
-            f"=== Stage 4 Non-Sudoku CSP DAPO-GRPO RL (chips={world_size}) ===\n"
+            f"=== Stage 4 Non-Sudoku CSP GRPO RL (chips={world_size}) ===\n"
             f"  global_rollout_B={global_rollout_batch} ({args.prompts_per_step}x{args.group_size}), "
             f"local_rollout_B={local_rollout_batch}, train_B={args.train_batch_size}, "
             f"T={args.train_seq_len}, P={args.prefill_len}, G={args.max_new_tokens}, max_hours={args.max_hours}",

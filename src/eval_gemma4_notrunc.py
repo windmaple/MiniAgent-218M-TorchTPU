@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
-"""Zero-truncation Gemma 4 E2B-it native thinking + native tool-calling eval (max_new_tokens=6144).
+"""Zero-truncation Gemma 4 E2B-it native thinking + native tool-calling Sudoku eval.
 
-Logs exact truncation counts (hit_cap_turns, hit_cap_episodes) alongside solve_rate, cell_acc,
-valid_move_rate, exact_first_move, format_rate, and median/max tokens per turn.
+Logs exact truncation counts alongside solve_rate, cell_acc, valid_move_rate,
+exact_first_move, format_rate, and median/max tokens per turn across all 8 TPU chips.
 """
 import argparse
 import json
 import os
+import re
 import sys
 import time
 from typing import Any, Dict, List
@@ -18,9 +19,74 @@ import torch.distributed as dist
 import torch_tpu
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
-from eval_gemma4_native import make_initial_messages, parse_gemma4_native_calls, place
 from sudoku_eval import HeldOutSudokuEnv
 from tpu_dist import cleanup_distributed, init_tpu_distributed
+
+
+def place(row: int, col: int, value: int) -> dict:
+    """Place an integer digit at 1-indexed (row, col) on the Sudoku board.
+
+    Args:
+        row: 1-indexed row number.
+        col: 1-indexed column number.
+        value: Digit to place in the cell.
+    """
+    pass
+
+
+def parse_gemma4_native_calls(raw_text: str) -> List[Dict[str, int]]:
+    """Parse Gemma 4 native tool calls `<|tool_call>call:place{col:4,row:4,value:1}<tool_call|>` in order."""
+    calls: List[Dict[str, int]] = []
+    bodies = re.findall(r"<\|tool_call>call:place\{([^}]*)\}<tool_call\|>", raw_text, flags=re.S)
+    if not bodies:
+        bodies = re.findall(r"call:place\{([^}]*)\}", raw_text, flags=re.S)
+    for body in bodies:
+        mr = re.search(r"row\s*:\s*(\d+)", body)
+        mc = re.search(r"col\s*:\s*(\d+)", body)
+        mv = re.search(r"value\s*:\s*(\d+)", body)
+        if mr and mc and mv:
+            calls.append({"row": int(mr.group(1)), "col": int(mc.group(1)), "value": int(mv.group(1))})
+    if calls:
+        return calls
+
+    for raw in re.findall(r"\{[^{}]*\"row\"[^{}]*\"col\"[^{}]*\"value\"[^{}]*\}", raw_text, flags=re.S):
+        try:
+            obj = json.loads(raw)
+            calls.append({"row": int(obj["row"]), "col": int(obj["col"]), "value": int(obj["value"])})
+        except Exception:
+            continue
+    if calls:
+        return calls
+
+    for r, c, v in re.findall(
+        r"place\s*\(\s*(?:row\s*=\s*)?(\d+)\s*,\s*(?:col\s*=\s*)?(\d+)\s*,\s*(?:value\s*=\s*)?(\d+)\s*\)",
+        raw_text,
+        flags=re.I,
+    ):
+        calls.append({"row": int(r), "col": int(c), "value": int(v)})
+    return calls
+
+
+def make_initial_messages(env: HeldOutSudokuEnv, single_move: bool = False) -> List[Dict[str, Any]]:
+    base = env.prompt_messages()
+    if single_move:
+        sys_txt = "You are a precise Sudoku solver. Deduce one forced empty cell and call the `place` tool."
+        user_txt = base[1]["content"]
+    else:
+        sys_txt = (
+            "You are a precise Sudoku solver. Your goal is to solve the ENTIRE Sudoku puzzle by calling the "
+            "`place` tool repeatedly until `solved` is true. After every tool response where `solved` is false, "
+            "immediately call `place` again for the next forced empty cell(s) - do not stop with a text message "
+            "until the entire board is solved."
+        )
+        user_txt = base[1]["content"].replace(
+            "Fill one empty cell using the `place` tool.",
+            "Solve the entire board by calling the `place` tool until `solved` is true.",
+        )
+    return [
+        {"role": "system", "content": sys_txt},
+        {"role": "user", "content": user_txt},
+    ]
 
 
 @torch.no_grad()

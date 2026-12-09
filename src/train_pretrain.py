@@ -350,7 +350,7 @@ def parse_weights(s: str) -> Dict[str, float]:
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--stage", type=str, required=True, choices=["stage1_base", "stage2_midtrain"])
-    parser.add_argument("--shards_root", type=str, default=os.path.expanduser("~/data/miniagent/data/shards"))
+    parser.add_argument("--shards_root", type=str, default=os.path.expanduser("~/data/sudoku_218m/shards"))
     parser.add_argument("--domain_weights", type=str, required=True)
     parser.add_argument("--out_dir", type=str, required=True)
     parser.add_argument("--log_file", type=str, required=True)
@@ -384,7 +384,7 @@ def main():
     parser.add_argument("--wandb_group", type=str, default="miniagent-218m-v1")
     parser.add_argument("--wandb_run_id", type=str, default="")
     parser.add_argument("--wandb_resume", type=str, default="allow")
-    parser.add_argument("--wandb_dir", type=str, default=os.path.expanduser("~/data/general_agent/wandb"))
+    parser.add_argument("--wandb_dir", type=str, default=os.path.expanduser("~/data/sudoku_218m/wandb"))
     args = parser.parse_args()
 
     rank, world_size, local_rank, device = init_tpu_distributed()

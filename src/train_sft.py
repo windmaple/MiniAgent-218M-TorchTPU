@@ -67,9 +67,9 @@ def eval_sft(
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--init_from", type=str, required=True)
-    parser.add_argument("--sft_dir", type=str, default=os.path.expanduser("~/data/miniagent/data/sft"))
-    parser.add_argument("--out_dir", type=str, default=os.path.expanduser("~/data/miniagent/checkpoints/stage3_sft"))
-    parser.add_argument("--log_file", type=str, default=os.path.expanduser("~/data/miniagent/logs/stage3_sft.jsonl"))
+    parser.add_argument("--sft_dir", type=str, default=os.path.expanduser("~/data/sudoku_218m/sft"))
+    parser.add_argument("--out_dir", type=str, default=os.path.expanduser("~/data/sudoku_218m/checkpoints/stage3_sft"))
+    parser.add_argument("--log_file", type=str, default=os.path.expanduser("~/data/sudoku_218m/logs/stage3_sft.jsonl"))
     parser.add_argument("--batch_size", type=int, default=10)
     parser.add_argument("--ce_chunks", type=int, default=10)
     parser.add_argument("--grad_accum", type=int, default=7)
@@ -86,7 +86,7 @@ def main():
     parser.add_argument("--wandb_project", type=str, default="miniagent-218m-torchtpu")
     parser.add_argument("--wandb_group", type=str, default="miniagent-218m-v2")
     parser.add_argument("--wandb_run_id", type=str, default="miniagent218m_v2_stage3_sft")
-    parser.add_argument("--wandb_dir", type=str, default=os.path.expanduser("~/data/general_agent/wandb"))
+    parser.add_argument("--wandb_dir", type=str, default=os.path.expanduser("~/data/sudoku_218m/wandb"))
     args = parser.parse_args()
 
     rank, world_size, local_rank, device = init_tpu_distributed()

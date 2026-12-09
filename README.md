@@ -44,8 +44,6 @@ Evaluated on identical held-out Sudoku boards and seeds (`10000`, `20000`, `3000
 ## Repository structure (`src/`)
 - `config.py`, `model.py`, `tokenizer_utils.py` - `MiniAgent-218M` architecture (`16L x 1024`, `d_ff=2560`, `8Q/2KV` GQA, RoPE/QK-Norm, optional activation checkpointing, chunked CE loss, last-token prefill logits projection) and unified `<tools>` chat/tool formatting.
 - `csp_envs.py`, `prepare_data.py`, `train_grpo_csp.py` - 7 strictly non-Sudoku CSP/grid-deduction environments (including `grid_set_ops_sparse`), `"sudoku"`-filtered web/CSP/SFT data prep, and 8-chip on-policy CSP GRPO RL trainer.
-- `sudoku_eval.py`, `eval_gemma4_native.py`, `eval_gemma4_notrunc.py` - Strictly held-out 4-suite Sudoku evaluation harness and fair zero-truncation Gemma 4 E2B-it native thinking + tool-calling comparison scripts.
 - `train_pretrain.py`, `train_sft.py` - Multi-chip Stage 1-2 pre-training/mid-training (8-way sharded Muon + AdamW, WSD schedule) and Stage 3 assistant-masked SFT.
-- `tpu_dist.py`, `launch_tpu.py`, `benchmark_v5e8.py` - 8-chip TorchTPU launcher (`set_tpu_launch_env`), fused BF16 `funcol.all_reduce`, multi-chip `tpu-info` telemetry, and `v5litepod-8` throughput benchmarks.
-- `generation.py`, `tools_env.py`, `benchmark_envs.py`, `benchmark_rollout.py`, `train_grpo.py`, `eval_suite.py` - Dual-bucket static KV-cache TPU generator and legacy agentic benchmark utilities.
-- `word_lists.py`, `general_envs.py`, `prepare_general_data.py`, `train_grpo_general.py`, `heldout_eval.py`, `eval_gemma4_general.py` - Multi-domain transfer exploration suite (Sudoku + Wordle + FrozenLake).
+- `generation.py`, `sudoku_eval.py`, `eval_gemma4_notrunc.py` - Dual-bucket static KV-cache TPU generator, strictly held-out 4-suite Sudoku evaluation harness, and zero-truncation Gemma 4 E2B-it native thinking + tool-calling baseline.
+- `tpu_dist.py`, `launch_tpu.py` - 8-chip TorchTPU launcher (`set_tpu_launch_env`), fused BF16 `funcol.all_reduce`, and multi-chip `tpu-info` telemetry.

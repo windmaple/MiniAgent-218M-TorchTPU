@@ -1,11 +1,8 @@
-import json
 from typing import List, Optional, Tuple
 import torch
 import torch.nn.functional as F
 
 from model import MiniAgentGPT
-from tokenizer_utils import MiniAgentTokenizer, parse_tool_calls
-from tools_env import execute_tool
 
 
 def _sample_from_logits(logits: torch.Tensor, temp: torch.Tensor, top_p: float, top_k: int = 64) -> torch.Tensor:
@@ -231,68 +228,3 @@ class BatchedTPUGenerator:
                 )
                 i += len(chunk)
         return results
-
-
-def run_multiturn_agent_batch(
-    generator: BatchedTPUGenerator,
-    tok: MiniAgentTokenizer,
-    tasks: List[dict],
-    max_tool_turns: int = 3,
-    max_new_tokens: int = 256,
-    temperature: float = 0.0,
-    top_p: float = 0.95,
-) -> List[dict]:
-    """Run live multi-turn agentic interaction against tools_env.execute_tool in batched parallel."""
-    states = []
-    for task in tasks:
-        msgs = list(task["prompt_messages"])
-        states.append({
-            "tools": task.get("tools"),
-            "messages": msgs,
-            "tool_calls_made": [],
-            "malformed_calls": 0,
-            "assistant_texts": [],
-            "assistant_token_spans": [],
-            "done": False,
-        })
-
-    for turn in range(max_tool_turns + 1):
-        active_indices = [i for i, st in enumerate(states) if not st["done"]]
-        if not active_indices:
-            break
-
-        prompts = []
-        for i in active_indices:
-            st = states[i]
-            prompt_str = tok.format_chat(st["messages"], tools=st["tools"], add_generation_prompt=True)
-            prompts.append(tok.encode(prompt_str))
-
-        gen_lists = generator.generate_many(
-            prompts, max_new_tokens=max_new_tokens, temperature=temperature, top_p=top_p
-        )
-
-        for idx, p_ids, g_ids in zip(active_indices, prompts, gen_lists):
-            st = states[idx]
-            st["assistant_token_spans"].append((p_ids, g_ids))
-            clean_ids = [t for t in g_ids if t not in (tok.im_end_id, tok.eot_id)]
-            text = tok.decode(clean_ids, skip_special_tokens=False).strip()
-            st["assistant_texts"].append(text)
-            st["messages"].append({"role": "assistant", "content": text})
-
-            calls, bad = parse_tool_calls(text)
-            st["malformed_calls"] += bad
-            if calls and turn < max_tool_turns and st["tools"]:
-                allowed_names = {t["name"] for t in st["tools"]}
-                resp_blocks = []
-                for c in calls[:4]:
-                    st["tool_calls_made"].append(c)
-                    if c["name"] in allowed_names:
-                        res = execute_tool(c["name"], c["arguments"])
-                    else:
-                        res = {"error": f"Tool '{c['name']}' is not available in the provided tool list."}
-                    resp_blocks.append(f"<tool_response>\n{json.dumps(res, ensure_ascii=False)}\n</tool_response>")
-                st["messages"].append({"role": "tool", "content": "\n".join(resp_blocks)})
-            else:
-                st["done"] = True
-
-    return states
