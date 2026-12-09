@@ -27,18 +27,18 @@ From-scratch **218M-parameter agentic reasoning Transformer** trained end-to-end
 
 ## Strictly held-out zero-shot Sudoku progression and fair comparison vs. Gemma 4 E2B-it
 
-Evaluated on identical held-out Sudoku boards and seeds (`10000`, `20000`, `30000`, `40000`). For a fair comparison, **Gemma 4 E2B-it** (`5.1B` total / `E2B` effective params) was evaluated with **native thinking (`enable_thinking=True`)**, **native tool calling (`tools=[place]`)**, and a **`6,144`-token per-turn budget** to eliminate truncation (`0-1` truncated episodes per suite):
+Evaluated on identical held-out Sudoku boards and seeds (`10000`, `20000`, `30000`, `40000`). For a fair comparison, **Gemma 4 E2B-it** (`5.1B` total / `E2B` effective params) was evaluated with **native thinking (`enable_thinking=True`)**, **native tool calling (`tools=[place]`)**, an **`8,192`-token input window**, and a **`16,384`-token per-turn output budget** (`batch_size=1`, no history trimming), achieving **strictly zero truncations (`0/80` episodes, `100.0%` format rate)** across all 4 suites:
 
-| Held-out Sudoku suite | `stage1_base` | `stage2_midtrain` | `stage3_sft` | **`MiniAgent-218M`** *(`stage4_grpo`, zero Sudoku, `<=256` tok/turn)* | **`Gemma 4 E2B-it`** *(native think + tools, `<=6144` tok/turn)* |
+| Held-out Sudoku suite | `stage1_base` | `stage2_midtrain` | `stage3_sft` | **`MiniAgent-218M`** *(`stage4_grpo`, zero Sudoku, `<=256` tok/turn)* | **`Gemma 4 E2B-it`** *(native think + tools, `<=16384` tok/turn, `0` trunc)* |
 | :--- | :---: | :---: | :---: | :---: | :---: |
 | **4x4 full play** (`7` blanks) | `37.5%` solve | `95.3%` solve | `98.4%` solve | `96.9%` solve (`98.2%` valid, `med 95` tok/turn) | **`100.0%`** solve (`96.6%` valid, `med 528` tok/turn, `0/16` trunc) |
 | **6x6 full play** (`10` blanks) | `0.0%` solve | `62.5%` solve | `53.1%` solve | **`93.8%`** solve (`98.1%` valid, `med 136` tok/turn) | **`93.8%`** solve (`91.8%` valid, `med 1,019` tok/turn, `0/16` trunc) |
-| **9x9 easy full play** (`10` blanks) | `0.0%` solve | `95.0%` solve | `47.5%` solve | **`95.0%`** solve (`98.0%` valid, `med 163` tok/turn) | `87.5%` solve (`94.9%` valid, `med 1,232` tok/turn, `1/16` trunc) |
-| **9x9 medium deduce** (`36` blanks) | `54.2%` exact | `49.0%` exact | `60.4%` exact | `66.7%` exact (`84.2%` valid, `med 175` tok/turn) | **`96.9%`** exact (`100.0%` valid, `med 2,011` tok/turn, `1/32` trunc) |
+| **9x9 easy full play** (`10` blanks) | `0.0%` solve | `95.0%` solve | `47.5%` solve | **`95.0%`** solve (`98.0%` valid, `med 163` tok/turn) | `93.8%` solve (`91.7%` valid, `med 1,230` tok/turn, `0/16` trunc) |
+| **9x9 medium deduce** (`36` blanks) | `54.2%` exact | `49.0%` exact | `60.4%` exact | `66.7%` exact (`84.2%` valid, `med 175` tok/turn) | **`96.9%`** exact (`100.0%` valid, `med 2,107` tok/turn, `0/32` trunc) |
 
 - **Key takeaways:**
-  - Despite being **~23x smaller** in total parameters and never seeing Sudoku during training, `MiniAgent-218M` matches or beats zero-truncation **Gemma 4 E2B-it** on both larger multi-turn full-play suites (**`93.8%`** tie on 6x6 with `+6.3pp` higher valid-move rate; **`95.0%`** vs. `87.5%` = **`+7.5pp`** win on 9x9 Easy) and hits **`96.9%`** on 4x4, using **5.6-7.6x fewer tokens per turn**.
-  - Adding `grid_set_ops_sparse` (irregular non-box 24-44 blank grids with explicit candidate skipping) + 23.6B pre-training tokens pushed `MiniAgent-218M` to **`66.7%`** exact 1st-move accuracy on 36-blank **9x9 Medium Deduce** (outperforming even our 1.5x larger `MiniAgent-321M`'s `63.5%`), while **Gemma 4 E2B-it** still wins decisively (**`96.9%`**) when allowed ~2,011 thinking tokens per move.
+  - Despite being **~23x smaller** in total parameters and never seeing Sudoku during training, `MiniAgent-218M` matches or edges out zero-truncation **Gemma 4 E2B-it** on both larger multi-turn full-play suites (**`93.8%`** tie on 6x6 with `+6.3pp` higher valid-move rate; **`95.0%`** vs. `93.8%` = **`+1.2pp`** win on 9x9 Easy with `+6.3pp` higher valid-move rate) and hits **`96.9%`** on 4x4, using **5.6-7.5x fewer tokens per turn**.
+  - Adding `grid_set_ops_sparse` (irregular non-box 24-44 blank grids with explicit candidate skipping) + 23.6B pre-training tokens pushed `MiniAgent-218M` to **`66.7%`** exact 1st-move accuracy on 36-blank **9x9 Medium Deduce** (outperforming even our 1.5x larger `MiniAgent-321M`'s `63.5%`), while **Gemma 4 E2B-it** still wins decisively (**`96.9%`**, `0/32` trunc) when allowed ~2,107 thinking tokens per move.
   - Stage 4 on-policy DAPO-GRPO RL provided massive zero-shot lifts over SFT: **`+40.6pp`** on 6x6 (`53.1% -> 93.8%`), **`+47.5pp`** on 9x9 Easy (`47.5% -> 95.0%`), and **`+6.3pp`** on 9x9 Medium (`60.4% -> 66.7%`).
 
 ## Repository structure (`src/`)

@@ -30,8 +30,9 @@ def generate_batch_logged(
     messages_list: List[List[Dict[str, Any]]],
     device: torch.device,
     eos_ids: List[int],
-    max_new_tokens: int = 6144,
-    batch_size: int = 2,
+    max_new_tokens: int = 16384,
+    max_input_length: int = 8192,
+    batch_size: int = 1,
 ):
     results = []
     for s in range(0, len(messages_list), batch_size):
@@ -46,7 +47,8 @@ def generate_batch_logged(
             )
             for msgs in chunk
         ]
-        inp = tok(prompts, return_tensors="pt", padding=True, truncation=True, max_length=4096)
+        raw_lens = [len(tok.encode(p, add_special_tokens=False)) for p in prompts]
+        inp = tok(prompts, return_tensors="pt", padding=True, truncation=True, max_length=max_input_length)
         inp = {k: v.to(device) for k, v in inp.items()}
         in_len = inp["input_ids"].shape[1]
         out = model.generate(
@@ -58,12 +60,12 @@ def generate_batch_logged(
             eos_token_id=eos_ids,
             pad_token_id=tok.pad_token_id,
         )
-        for row in out:
+        for row, rlen in zip(out, raw_lens):
             gen_ids = row[in_len:]
             # Strip trailing pad tokens to get true generated length
             non_pad = (gen_ids != tok.pad_token_id).nonzero(as_tuple=False)
             gen_len = int(non_pad[-1].item()) + 1 if len(non_pad) > 0 else 0
-            hit_cap = gen_len >= max_new_tokens
+            hit_cap = (gen_len >= max_new_tokens) or (rlen > max_input_length)
             raw = tok.decode(gen_ids[:gen_len], skip_special_tokens=False)
             results.append((raw, gen_len, hit_cap))
     return results
@@ -81,6 +83,7 @@ def eval_suite_notrunc(
     base_seed: int,
     max_turns: int,
     max_new_tokens: int,
+    max_input_length: int,
     batch_size: int,
     rank: int,
     world_size: int,
@@ -90,6 +93,7 @@ def eval_suite_notrunc(
     envs = [HeldOutSudokuEnv(box_r, box_c, n_blanks=n_blanks, seed=base_seed + i) for i in local_indices]
     states = [
         {
+            "seed": base_seed + i,
             "env": e,
             "messages": make_initial_messages(e, single_move=single_move),
             "done": False,
@@ -99,7 +103,7 @@ def eval_suite_notrunc(
             "trunc_turns": 0,
             "turn_toks": [],
         }
-        for e in envs
+        for i, e in zip(local_indices, envs)
     ]
 
     for turn in range(max_turns):
@@ -109,7 +113,9 @@ def eval_suite_notrunc(
         msgs_batch = [states[i]["messages"] for i in active]
         gens = generate_batch_logged(
             model, tok, msgs_batch, device, eos_ids,
-            max_new_tokens=max_new_tokens, batch_size=batch_size,
+            max_new_tokens=max_new_tokens,
+            max_input_length=max_input_length,
+            batch_size=batch_size,
         )
         for i, (raw, gen_len, hit_cap) in zip(active, gens):
             st = states[i]
@@ -117,6 +123,11 @@ def eval_suite_notrunc(
             st["turn_toks"].append(gen_len)
             if hit_cap:
                 st["trunc_turns"] += 1
+                print(
+                    f"[TRUNC DIAGNOSTIC | rank={rank} seed={st['seed']} turn={st['turns']} len={gen_len}] "
+                    f"tail={raw[-220:]!r}",
+                    flush=True,
+                )
             moves = parse_gemma4_native_calls(raw)
             if not moves:
                 st["done"] = True
@@ -143,8 +154,8 @@ def eval_suite_notrunc(
                 if st["env"].invalid_moves >= 4:
                     st["done"] = True
                     break
-            if len(st["messages"]) > 10:
-                st["messages"] = st["messages"][:2] + st["messages"][-8:]
+            if len(st["messages"]) > 40:
+                st["messages"] = st["messages"][:2] + st["messages"][-38:]
 
     local_recs = [
         {
@@ -185,9 +196,11 @@ def eval_suite_notrunc(
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--model_id", type=str, default="google/gemma-4-E2B-it")
-    parser.add_argument("--max_new_tokens", type=int, default=6144)
-    parser.add_argument("--batch_size", type=int, default=2)
-    parser.add_argument("--out_json", type=str, default=os.path.expanduser("~/data/sudoku_project/eval/sudoku_gemma4_e2b_notrunc.json"))
+    parser.add_argument("--max_new_tokens", type=int, default=16384)
+    parser.add_argument("--max_input_length", type=int, default=8192)
+    parser.add_argument("--batch_size", type=int, default=1)
+    parser.add_argument("--suites", type=str, default="", help="Optional comma-separated subset of suites to re-run and merge")
+    parser.add_argument("--out_json", type=str, default=os.path.expanduser("~/data/sudoku_218m/eval/sudoku_gemma4_e2b_notrunc.json"))
     args = parser.parse_args()
 
     rank, world_size, local_rank, device = init_tpu_distributed()
@@ -208,18 +221,24 @@ def main():
     if is_main:
         print(
             f"[GEMMA4 NOTRUNC] Loaded {args.model_id} on {world_size} TPU chips "
-            f"(max_new_tokens={args.max_new_tokens}, batch={args.batch_size}/chip)",
+            f"(max_new_tokens={args.max_new_tokens}, max_input_length={args.max_input_length}, batch={args.batch_size}/chip)",
             flush=True,
         )
 
     t0 = time.time()
-    results: Dict[str, Any] = {
+    results: Dict[str, Any] = {}
+    if os.path.exists(args.out_json):
+        with open(args.out_json) as f:
+            results = json.load(f)
+    results.update({
         "label": "gemma4_e2b_it_think_notrunc",
         "model_id": args.model_id,
         "enable_thinking": True,
         "native_tools": True,
         "max_new_tokens": args.max_new_tokens,
-    }
+        "max_input_length": args.max_input_length,
+    })
+    only_suites = {s.strip() for s in args.suites.split(",") if s.strip()}
     suites = [
         ("sudoku_4x4_play", 2, 2, 16, 7, 10000, 12),
         ("sudoku_6x6_play", 2, 3, 16, 10, 20000, 16),
@@ -227,16 +246,22 @@ def main():
         ("sudoku_9x9_deduce_med", 3, 3, 32, 36, 40000, 1),
     ]
     for name, br, bc, n_puz, n_blk, seed, mturns in suites:
+        if only_suites and name not in only_suites:
+            continue
         ts = time.time()
         res = eval_suite_notrunc(
             model, tok, device, eos_ids, br, bc, n_puz, n_blk, seed, mturns,
             max_new_tokens=args.max_new_tokens,
+            max_input_length=args.max_input_length,
             batch_size=args.batch_size,
             rank=rank, world_size=world_size,
         )
         results[name] = res
         if is_main:
             print(f"[GEMMA4 NOTRUNC] {name} ({time.time()-ts:.1f}s): {res}", flush=True)
+            os.makedirs(os.path.dirname(args.out_json), exist_ok=True)
+            with open(args.out_json, "w") as f:
+                json.dump(results, f, indent=2)
 
     results["elapsed_sec"] = round(time.time() - t0, 1)
     if is_main:
