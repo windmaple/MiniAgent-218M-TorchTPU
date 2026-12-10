@@ -64,7 +64,7 @@ def parse_move_calls(raw_text: str) -> List[Dict[str, str]]:
 @torch.no_grad()
 def generate_batch_gemma4(
     model, tok, messages_list: List[List[Dict[str, Any]]], device: torch.device,
-    eos_ids: List[int], max_new_tokens: int = 6144, max_input_length: int = 8192, batch_size: int = 1,
+    eos_ids: List[int], max_new_tokens: int = 6144, max_input_length: int = 16384, batch_size: int = 1,
 ):
     results = []
     for s in range(0, len(messages_list), batch_size):
@@ -192,6 +192,7 @@ def main():
     parser.add_argument("--max_new_tokens", type=int, default=6144)
     parser.add_argument("--batch_size", type=int, default=1)
     parser.add_argument("--out_json", type=str, default=os.path.expanduser("~/data/frozenlake_218m/eval/frozenlake_gemma4_e2b_notrunc.json"))
+    parser.add_argument("--only_suites", type=str, default="", help="Comma-separated suite names to run (merges into existing out_json)")
     args = parser.parse_args()
 
     rank, world_size, local_rank, device = init_tpu_distributed()
@@ -216,11 +217,18 @@ def main():
         "native_tools": True,
         "max_new_tokens": args.max_new_tokens,
     }
+    if args.only_suites and os.path.exists(args.out_json):
+        with open(args.out_json) as f:
+            results = json.load(f)
+    only_set = {s.strip() for s in args.only_suites.split(",") if s.strip()}
     for name, ng, n_g, seed, slip, mturns in [
         ("frozenlake_4x4_det", 4, 32, 70000, False, 16),
         ("frozenlake_8x8_det", 8, 32, 80000, False, 28),
         ("frozenlake_4x4_slippery", 4, 32, 90000, True, 24),
+        ("frozenlake_8x8_slippery", 8, 32, 100000, True, 64),
     ]:
+        if only_set and name not in only_set:
+            continue
         ts = time.time()
         res = eval_gemma4_frozenlake(model, tok, device, eos_ids, ng, n_g, seed, slip, mturns, args.max_new_tokens, args.batch_size, rank, world_size)
         results[name] = res

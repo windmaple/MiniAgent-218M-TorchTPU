@@ -61,10 +61,10 @@ def _fl_bfs(grid: List[List[str]]) -> Optional[int]:
     return None
 
 
-def _fl_optimal_slippery_val(grid: List[List[str]]) -> float:
+def _fl_optimal_slippery_val(grid: List[List[str]], gamma: float = 0.99, iters: int = 120) -> float:
     n = len(grid)
     V = {(r, c): (1.0 if (r, c) == (n - 1, n - 1) else 0.0) for r in range(n) for c in range(n)}
-    for _ in range(120):
+    for _ in range(iters):
         newV = dict(V)
         for r in range(n):
             for c in range(n):
@@ -79,7 +79,7 @@ def _fl_optimal_slippery_val(grid: List[List[str]]) -> float:
                         nr, nc = r + dr, c + dc
                         if not (0 <= nr < n and 0 <= nc < n):
                             nr, nc = r, c
-                        q += (1.0 / 3.0) * 0.99 * V[(nr, nc)]
+                        q += (1.0 / 3.0) * gamma * V[(nr, nc)]
                     if q > best:
                         best = q
                 newV[(r, c)] = best
@@ -110,8 +110,10 @@ class HeldOutFrozenLakeEnv:
             d = _fl_bfs(grid)
             if d is None:
                 continue
-            if is_slippery and _fl_optimal_slippery_val(grid) < 0.72:
-                continue
+            if is_slippery:
+                v_opt = _fl_optimal_slippery_val(grid, gamma=1.0, iters=300) if n >= 8 else _fl_optimal_slippery_val(grid)
+                if v_opt < 0.72:
+                    continue
             self.grid = grid
             self.opt_dist = d
             break
@@ -291,6 +293,7 @@ def main():
     parser.add_argument("--prefill_len", type=int, default=1664)
     parser.add_argument("--max_new_tokens", type=int, default=256)
     parser.add_argument("--batch_size", type=int, default=16)
+    parser.add_argument("--only_suites", type=str, default="", help="Comma-separated suite names to run (merges into existing out_json)")
     args = parser.parse_args()
 
     rank, world_size, local_rank, device = init_tpu_distributed()
@@ -307,12 +310,19 @@ def main():
 
     t0 = time.time()
     results: Dict[str, Any] = {"label": args.label, "ckpt": args.ckpt}
+    if args.only_suites and os.path.exists(args.out_json):
+        with open(args.out_json) as f:
+            results = json.load(f)
+    only_set = {s.strip() for s in args.only_suites.split(",") if s.strip()}
     suites = [
         ("frozenlake_4x4_det", 4, 64, 70000, False, 16),
         ("frozenlake_8x8_det", 8, 64, 80000, False, 28),
         ("frozenlake_4x4_slippery", 4, 64, 90000, True, 24),
+        ("frozenlake_8x8_slippery", 8, 64, 100000, True, 64),
     ]
     for name, ng, n_g, seed, slip, mturns in suites:
+        if only_set and name not in only_set:
+            continue
         res = eval_frozenlake_suite(generator, tok, ng, n_g, seed, slip, mturns, args.max_new_tokens, rank, world_size)
         results[name] = res
         if is_main:
