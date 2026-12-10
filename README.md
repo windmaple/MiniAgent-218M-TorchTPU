@@ -44,7 +44,9 @@ Evaluated on identical held-out Gymnasium-style FrozenLake seeds (`70000+`, `800
 | **8x8 deterministic** (`<=28` turns) | `0.0%` (`32.8%` hole) | `7.8%` (`92.2%` hole) | `37.5%` (`62.5%` hole) | `56.3%` (`43.8%` hole, `14.33` steps) | `54.7%` (`45.3%` hole, `14.34` steps) | **`71.9%`** (`28.1%` hole, `15.43` steps, `med 315` tok) |
 | **4x4 slippery** (`<=24` turns) | `0.0%` (`10.9%` hole) | `0.0%` (`9.4%` hole) | `48.4%` (`14.1%` hole) | `54.7%` (`15.6%` hole, `15.89` steps) | **`57.8%`** (`14.1%` hole, `15.65` steps) | `40.6%` (`53.1%` hole, `15.31` steps, `med 347` tok) |
 | **8x8 slippery** (`<=64` turns, DP `48.4%`) | `0.0%` (`10.9%` hole) | `0.0%` (`6.3%` hole) | `6.3%` (`92.2%` hole) | **`7.8%`** (`89.1%` hole, `29.4` steps) | **`7.8%`** (`87.5%` hole, `29.4` steps) | `0.0%` (`100.0%` hole, `med 372` tok) |
-| **4-suite macro average** | `0.0%` | `7.8%` | `48.1%` | `54.7%` (`100%` fmt) | **`55.1%`** (`100%` fmt) | `51.6%` (`100%` fmt, `0/128` trunc) |
+| **4-suite macro average** *(unweighted mean)* | `0.0%` | `7.8%` | `48.1%` | `54.7%` (`100%` fmt) | **`55.1%`** (`100%` fmt) | `51.6%` (`100%` fmt, `0/128` trunc) |
+
+*Note: **4-suite macro average** is the unweighted arithmetic mean of the 4 FrozenLake suite solve rates (`25%` weight per suite, independent of episode count `n` or turn length).*
 
 - **Key takeaways:**
   - Despite being **~23x smaller in total parameters** (`~11x` smaller effective) and never seeing FrozenLake, `{S, F, H, G}`, or slippery-ice vocabulary during training, **`MiniAgent-218M` beats zero-truncation Gemma 4 E2B-it on 3 of 4 held-out FrozenLake suites (`4x4 det`, `4x4 slippery`, `8x8 slippery`) and on overall 4-suite macro average (`54.7%` `best.pt` / `55.1%` `final.pt` vs. `51.6%`)**.
