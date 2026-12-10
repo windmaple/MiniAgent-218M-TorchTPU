@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Stage 4: Pure On-Policy Multi-Turn GRPO RL on Non-Sudoku CSP Environments (8x TPU v5e).
+"""Stage 4: Pure On-Policy Multi-Turn GRPO RL on Strictly Non-FrozenLake Spatial/MDP Environments (8x TPU v5e).
 
-Strictly excludes Sudoku! Trains on interactive multi-turn play across:
-  futoshiki, kenken, graph_coloring, skyscrapers, grid_set_ops (4x4..9x9), grid_set_ops_sparse (6x6..9x9), minesweeper.
+Trains on 7 non-FrozenLake spatial/MDP environments (zero {S,F,H,G} legends, zero FrozenLake data):
+  grid_nav_det, corridor_detour, stochastic_drift_mdp, windy_corridor_hard,
+  grid_map_lookup, key_door_maze, portal_grid_nav.
 """
 import argparse
 import json
@@ -22,47 +23,42 @@ try:
 except ImportError:
     wandb = None
 
-from csp_envs import fmt_tool_resp, make_csp_env
 from generation import BatchedTPUGenerator
 from model import load_checkpoint, save_checkpoint
+from spatial_envs import fmt_tool_resp, make_spatial_env
 from tokenizer_utils import MiniAgentTokenizer, parse_tool_calls
 from tpu_dist import (
     broadcast_model,
     cleanup_distributed,
     coalesced_all_reduce_grads,
     init_tpu_distributed,
-    query_tpu_telemetry,
 )
 
 
-def run_csp_rollouts(
+def run_spatial_rollouts(
     generator: BatchedTPUGenerator,
     tok: MiniAgentTokenizer,
     specs: List[dict],
-    max_new_tokens: int = 192,
+    max_new_tokens: int = 256,
     temperature: float = 0.85,
     top_p: float = 0.95,
 ) -> Tuple[List[dict], List[float], List[dict]]:
-    """Run batched multi-turn interactive rollouts across non-Sudoku CSP environments."""
-    envs = [make_csp_env(sp["family"], seed=sp["seed"], difficulty=sp.get("difficulty", "medium")) for sp in specs]
+    envs = [make_spatial_env(sp["family"], seed=sp["seed"], difficulty=sp.get("difficulty", "medium")) for sp in specs]
     states = []
     for sp, env in zip(specs, envs):
-        init_blanks = getattr(env, "n_blanks", max(1, env.max_turns - 6))
         states.append({
             "family": sp["family"],
             "env": env,
             "tools": env.tool_schema,
             "messages": env.prompt_messages(),
             "assistant_texts": [],
-            "assistant_token_spans": [],
             "done": False,
             "solved": False,
-            "init_blanks": max(1, init_blanks),
             "malformed": 0,
-            "max_turns": min(sp.get("max_turns", env.max_turns), 16),
+            "max_turns": min(sp.get("max_turns", env.max_turns), 22),
         })
 
-    max_global_turns = max(st["max_turns"] for st in states) if states else 0
+    max_global_turns = max((st["max_turns"] for st in states), default=0)
     for turn in range(max_global_turns):
         active_idxs = [i for i, st in enumerate(states) if not st["done"] and turn < st["max_turns"]]
         if not active_idxs:
@@ -71,16 +67,18 @@ def run_csp_rollouts(
         prompts = []
         for i in active_idxs:
             st = states[i]
-            p_str = tok.format_chat(st["messages"], tools=st["tools"], add_generation_prompt=True)
-            prompts.append(tok.encode(p_str))
+            msgs = st["messages"]
+            # Always keep initial map (sys + user) + latest 14 messages so 8x8/9x9 episodes never lose the map!
+            if len(msgs) > 16:
+                msgs = msgs[:2] + msgs[-14:]
+            prompts.append(tok.encode(tok.format_chat(msgs, tools=st["tools"], add_generation_prompt=True)))
 
         gen_lists = generator.generate_many(
             prompts, max_new_tokens=max_new_tokens, temperature=temperature, top_p=top_p
         )
 
-        for idx, p_ids, g_ids in zip(active_idxs, prompts, gen_lists):
+        for idx, g_ids in zip(active_idxs, gen_lists):
             st = states[idx]
-            st["assistant_token_spans"].append((p_ids, g_ids))
             clean_ids = [t for t in g_ids if t not in (tok.im_end_id, tok.eot_id)]
             text = tok.decode(clean_ids, skip_special_tokens=False).strip()
             st["assistant_texts"].append(text)
@@ -89,7 +87,6 @@ def run_csp_rollouts(
             calls, bad = parse_tool_calls(text)
             st["malformed"] += bad
             if not calls:
-                # No tool call emitted -> give brief nudge or end if repeated
                 if turn + 1 >= st["max_turns"] or st["malformed"] >= 2:
                     st["done"] = True
                 else:
@@ -102,25 +99,27 @@ def run_csp_rollouts(
 
             call = calls[0]
             env = st["env"]
-            resp, solved = env.step(call.get("arguments", {}))
+            resp, solved = env.step(call.get("name", ""), call.get("arguments", {}))
             st["messages"].append({"role": "tool", "content": fmt_tool_resp(resp)})
             if solved:
                 st["solved"] = True
                 st["done"] = True
-            elif env.invalid_moves >= 4:
+            elif getattr(env, "fatal", False) or env.invalid_moves >= 4:
                 st["done"] = True
 
     rewards, infos = [], []
     for st in states:
         env = st["env"]
         solved = 1.0 if st["solved"] else 0.0
-        prog = min(1.0, env.valid_moves / max(1, st["init_blanks"]))
-        pen = 0.06 * env.invalid_moves + 0.08 * st["malformed"]
+        prog = float(env.progress_fraction())
+        fatal_pen = 0.60 if getattr(env, "fatal", False) else 0.0
+        pen = fatal_pen + 0.06 * env.invalid_moves + 0.08 * st["malformed"]
         r = solved + 0.35 * prog - pen
         rewards.append(float(r))
         infos.append({
             "env": st["family"],
             "correct": solved,
+            "fatal": 1.0 if getattr(env, "fatal", False) else 0.0,
             "valid_moves": env.valid_moves,
             "invalid_moves": env.invalid_moves,
             "turns": len(st["assistant_texts"]),
@@ -131,15 +130,15 @@ def run_csp_rollouts(
 def build_trajectory_tensor(
     tok: MiniAgentTokenizer,
     st: dict,
-    max_seq_len: int = 1536,
+    max_seq_len: int = 1920,
 ) -> Optional[Tuple[np.ndarray, np.ndarray, np.ndarray]]:
-    """Convert multi-turn rollout state into (x, y, assistant_mask) fixed-length arrays."""
     msgs = st["messages"]
     tools = st["tools"]
     ep_ids: List[int] = []
     ep_mask: List[float] = []
     sys_added = False
-    for m in msgs:
+    head_end_idx = 0
+    for m_idx, m in enumerate(msgs):
         role = m["role"]
         content = m["content"]
         if role == "system" and tools and not sys_added:
@@ -148,18 +147,19 @@ def build_trajectory_tensor(
         h_ids = tok.encode(f"<|im_start|>{role}\n")
         b_ids = tok.encode(content)
         t_ids = tok.encode("<|im_end|>\n")
-        ep_ids.extend(h_ids)
-        ep_mask.extend([0.0] * len(h_ids))
-        ep_ids.extend(b_ids)
-        ep_mask.extend([1.0 if role == "assistant" else 0.0] * len(b_ids))
-        ep_ids.extend(t_ids)
-        ep_mask.extend([1.0 if role == "assistant" else 0.0] * len(t_ids))
+        ep_ids.extend(h_ids); ep_mask.extend([0.0] * len(h_ids))
+        ep_ids.extend(b_ids); ep_mask.extend([1.0 if role == "assistant" else 0.0] * len(b_ids))
+        ep_ids.extend(t_ids); ep_mask.extend([1.0 if role == "assistant" else 0.0] * len(t_ids))
+        if m_idx == 1:
+            head_end_idx = len(ep_ids)
 
     if len(ep_ids) < 4:
         return None
     if len(ep_ids) > max_seq_len + 1:
-        ep_ids = ep_ids[-(max_seq_len + 1) :]
-        ep_mask = ep_mask[-(max_seq_len + 1) :]
+        keep_head = min(head_end_idx, max_seq_len // 3)
+        keep_tail = (max_seq_len + 1) - keep_head
+        ep_ids = ep_ids[:keep_head] + ep_ids[-keep_tail:]
+        ep_mask = ep_mask[:keep_head] + ep_mask[-keep_tail:]
 
     x = ep_ids[:-1]
     y = ep_ids[1:]
@@ -182,31 +182,31 @@ def build_trajectory_tensor(
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--init_from", type=str, required=True)
-    parser.add_argument("--out_dir", type=str, default=os.path.expanduser("~/data/sudoku_218m/checkpoints/stage4_grpo"))
-    parser.add_argument("--log_file", type=str, default=os.path.expanduser("~/data/sudoku_218m/logs/stage4_grpo.jsonl"))
-    parser.add_argument("--grpo_steps", type=int, default=200)
+    parser.add_argument("--out_dir", type=str, default=os.path.expanduser("~/data/frozenlake_218m/checkpoints/stage4_grpo"))
+    parser.add_argument("--log_file", type=str, default=os.path.expanduser("~/data/frozenlake_218m/logs/stage4_grpo.jsonl"))
+    parser.add_argument("--grpo_steps", type=int, default=220)
     parser.add_argument("--prompts_per_step", type=int, default=32)
     parser.add_argument("--group_size", type=int, default=8)
-    parser.add_argument("--train_batch_size", type=int, default=8)
-    parser.add_argument("--train_seq_len", type=int, default=1536)
-    parser.add_argument("--prefill_len", type=int, default=1344)
-    parser.add_argument("--max_new_tokens", type=int, default=192)
+    parser.add_argument("--train_batch_size", type=int, default=4)
+    parser.add_argument("--train_seq_len", type=int, default=1920)
+    parser.add_argument("--prefill_len", type=int, default=1664)
+    parser.add_argument("--max_new_tokens", type=int, default=256)
     parser.add_argument("--temperature", type=float, default=0.85)
     parser.add_argument("--top_p", type=float, default=0.95)
-    parser.add_argument("--lr", type=float, default=8.0e-6)
-    parser.add_argument("--kl_beta", type=float, default=0.04)
+    parser.add_argument("--lr", type=float, default=5.0e-6)
+    parser.add_argument("--kl_beta", type=float, default=0.06)
     parser.add_argument("--clip_eps", type=float, default=0.2)
     parser.add_argument("--clip_eps_high", type=float, default=0.28)
-    parser.add_argument("--ref_refresh_every", type=int, default=60)
+    parser.add_argument("--ref_refresh_every", type=int, default=50)
     parser.add_argument("--grad_clip", type=float, default=0.5)
-    parser.add_argument("--eval_every", type=int, default=20)
-    parser.add_argument("--save_every", type=int, default=40)
-    parser.add_argument("--max_hours", type=float, default=3.2)
+    parser.add_argument("--eval_every", type=int, default=15)
+    parser.add_argument("--save_every", type=int, default=30)
+    parser.add_argument("--max_hours", type=float, default=5.20)
     parser.add_argument("--seed", type=int, default=777)
-    parser.add_argument("--wandb_project", type=str, default="miniagent-218m-sudoku-clean")
+    parser.add_argument("--wandb_project", type=str, default="miniagent-218m-frozenlake-clean")
     parser.add_argument("--wandb_group", type=str, default="miniagent-218m-v5e8")
-    parser.add_argument("--wandb_run_id", type=str, default="miniagent218m_v5e8_stage4_grpo")
-    parser.add_argument("--wandb_dir", type=str, default=os.path.expanduser("~/data/sudoku_218m/wandb"))
+    parser.add_argument("--wandb_run_id", type=str, default="m218_fl_stage4_grpo")
+    parser.add_argument("--wandb_dir", type=str, default=os.path.expanduser("~/data/frozenlake_218m/wandb"))
     args = parser.parse_args()
 
     rank, world_size, local_rank, device = init_tpu_distributed()
@@ -227,7 +227,7 @@ def main():
 
     if is_main:
         print(
-            f"=== Stage 4 Non-Sudoku CSP GRPO RL (chips={world_size}) ===\n"
+            f"=== Stage 4 Non-FrozenLake Spatial/MDP GRPO RL (chips={world_size}) ===\n"
             f"  global_rollout_B={global_rollout_batch} ({args.prompts_per_step}x{args.group_size}), "
             f"local_rollout_B={local_rollout_batch}, train_B={args.train_batch_size}, "
             f"T={args.train_seq_len}, P={args.prefill_len}, G={args.max_new_tokens}, max_hours={args.max_hours}",
@@ -240,7 +240,7 @@ def main():
         wb_run = wandb.init(
             project=args.wandb_project,
             group=args.wandb_group,
-            name="stage4_grpo_csp",
+            name="stage4_grpo_spatial",
             id=args.wandb_run_id,
             resume="allow",
             dir=args.wandb_dir,
@@ -303,38 +303,36 @@ def main():
         lambda x, y: ref_model.compute_per_token_logprobs(x, y, chunks=lp_chunks), backend="tpu", dynamic=False
     )
 
-    # Balanced non-Sudoku CSP curriculum (dense + sparse 9x9 grid_set_ops + futoshiki + kenken + graph_coloring!)
     step_plan = [
-        "grid_set_ops", "grid_set_ops", "grid_set_ops", "grid_set_ops",
-        "grid_set_ops_sparse", "grid_set_ops_sparse", "grid_set_ops_sparse", "grid_set_ops_sparse",
-        "futoshiki", "futoshiki",
-        "kenken", "kenken",
-        "graph_coloring", "graph_coloring",
-        "skyscrapers",
-        "minesweeper",
+        "grid_nav_det", "grid_nav_det", "grid_nav_det", "grid_nav_det",
+        "corridor_detour", "corridor_detour", "corridor_detour",
+        "stochastic_drift_mdp", "stochastic_drift_mdp", "stochastic_drift_mdp",
+        "windy_corridor_hard", "windy_corridor_hard",
+        "grid_map_lookup", "grid_map_lookup",
+        "key_door_maze",
+        "portal_grid_nav",
     ]
 
-    # Strictly disjoint held-out non-Sudoku CSP validation suite (160 episodes, 20 per chip!)
     val_specs = []
     for k in range(32):
-        val_specs.append({"family": "grid_set_ops", "seed": 90_000_000 + k, "difficulty": "medium"})
+        val_specs.append({"family": "grid_nav_det", "seed": 90_000_000 + k, "difficulty": "medium"})
+    for k in range(24):
+        val_specs.append({"family": "corridor_detour", "seed": 91_000_000 + k, "difficulty": "medium"})
     for k in range(32):
-        val_specs.append({"family": "grid_set_ops_sparse", "seed": 96_000_000 + k, "difficulty": "medium"})
+        val_specs.append({"family": "stochastic_drift_mdp", "seed": 92_000_000 + k, "difficulty": "medium"})
     for k in range(24):
-        val_specs.append({"family": "futoshiki", "seed": 91_000_000 + k, "difficulty": "medium"})
-    for k in range(24):
-        val_specs.append({"family": "kenken", "seed": 92_000_000 + k, "difficulty": "medium"})
-    for k in range(24):
-        val_specs.append({"family": "graph_coloring", "seed": 93_000_000 + k, "difficulty": "medium"})
-    for k in range(12):
-        val_specs.append({"family": "skyscrapers", "seed": 94_000_000 + k, "difficulty": "medium"})
-    for k in range(12):
-        val_specs.append({"family": "minesweeper", "seed": 95_000_000 + k, "difficulty": "medium"})
+        val_specs.append({"family": "windy_corridor_hard", "seed": 93_000_000 + k, "difficulty": "medium"})
+    for k in range(16):
+        val_specs.append({"family": "grid_map_lookup", "seed": 94_000_000 + k, "difficulty": "medium"})
+    for k in range(16):
+        val_specs.append({"family": "key_door_maze", "seed": 95_000_000 + k, "difficulty": "medium"})
+    for k in range(16):
+        val_specs.append({"family": "portal_grid_nav", "seed": 96_000_000 + k, "difficulty": "medium"})
 
     def run_val_eval(step_num: int) -> Tuple[float, float]:
         policy.eval()
         local_val = val_specs[rank::world_size]
-        _, lv_rews, lv_infos = run_csp_rollouts(
+        _, lv_rews, lv_infos = run_spatial_rollouts(
             generator, tok, local_val, max_new_tokens=args.max_new_tokens, temperature=0.0
         ) if local_val else ([], [], [])
         if world_size > 1:
@@ -346,16 +344,17 @@ def main():
             v_rews, v_infos = lv_rews, lv_infos
         acc = float(np.mean([inf["correct"] for inf in v_infos])) if v_infos else 0.0
         mr = float(np.mean(v_rews)) if v_rews else 0.0
+        fatal_r = float(np.mean([inf["fatal"] for inf in v_infos])) if v_infos else 0.0
         if is_main:
             by_env: Dict[str, List[float]] = {}
             for inf in v_infos:
                 by_env.setdefault(inf["env"], []).append(inf["correct"])
             env_sum = {k: round(float(np.mean(v)), 3) for k, v in sorted(by_env.items())}
-            print(f"[stage4_grpo VAL] step={step_num} | csp_acc={acc*100:.1f}% | mean_r={mr:.3f} | by_env={env_sum}", flush=True)
+            print(f"[stage4_grpo VAL] step={step_num} | spatial_acc={acc*100:.1f}% | fatal={fatal_r*100:.1f}% | mean_r={mr:.3f} | by_env={env_sum}", flush=True)
             with open(args.log_file, "a") as lf:
-                lf.write(json.dumps({"stage": "stage4_grpo", "event": "val", "step": step_num, "val_acc": round(acc, 4), "val_mean_r": round(mr, 4), "by_env": env_sum}) + "\n")
+                lf.write(json.dumps({"stage": "stage4_grpo", "event": "val", "step": step_num, "val_acc": round(acc, 4), "val_fatal": round(fatal_r, 4), "val_mean_r": round(mr, 4), "by_env": env_sum}) + "\n")
             if wb_run is not None:
-                wb_run.log({"val_rl/csp_acc": acc, "val_rl/mean_reward": mr, **{f"val_rl/{k}": v for k, v in env_sum.items()}}, step=step_num)
+                wb_run.log({"val_rl/spatial_acc": acc, "val_rl/fatal_rate": fatal_r, "val_rl/mean_reward": mr, **{f"val_rl/{k}": v for k, v in env_sum.items()}}, step=step_num)
         return acc, mr
 
     best_val_acc, best_val_r = run_val_eval(0)
@@ -392,7 +391,7 @@ def main():
         expanded = [sp for sp in local_specs for _ in range(args.group_size)]
 
         policy.eval()
-        states, rewards, infos = run_csp_rollouts(
+        states, rewards, infos = run_spatial_rollouts(
             generator, tok, expanded, max_new_tokens=args.max_new_tokens, temperature=args.temperature, top_p=args.top_p
         ) if expanded else ([], [], [])
         t_rollout = time.time() - t_step
@@ -406,7 +405,6 @@ def main():
             for p_idx in range(local_n):
                 gc = c_arr[p_idx]
                 gr = r_arr[p_idx]
-                # Dynamic sampling: mixed solve/fail groups, OR high reward variance on partial progress
                 if (gc.max() >= 0.5 and gc.min() < 0.5) or (float(gr.std()) > 0.12):
                     local_mixed += 1
                     score = gc + 0.25 * gr if (gc.max() >= 0.5 and gc.min() < 0.5) else gr
@@ -419,10 +417,7 @@ def main():
                 built = build_trajectory_tensor(tok, st, max_seq_len=args.train_seq_len)
                 if built is None:
                     continue
-                xs.append(built[0])
-                ys.append(built[1])
-                ms.append(built[2])
-                advs.append(float(adv))
+                xs.append(built[0]); ys.append(built[1]); ms.append(built[2]); advs.append(float(adv))
 
         local_active = len(xs)
         if world_size > 1:
@@ -528,11 +523,13 @@ def main():
             for inf in all_infos:
                 by_env.setdefault(inf["env"], []).append(inf["correct"])
             acc_sum = {k: round(float(np.mean(v)), 3) for k, v in sorted(by_env.items())}
+            fatal_tr = round(float(np.mean([inf["fatal"] for inf in all_infos])), 3) if all_infos else 0.0
             rec = {
                 "stage": "stage4_grpo",
                 "step": step + 1,
                 "mean_reward": round(mean_r, 4),
                 "moving_reward": round(moving_r, 4),
+                "fatal_rate": fatal_tr,
                 "mixed_groups": mixed_groups,
                 "active_trajs": n_active,
                 "pg_loss": round(total_pg, 4),
@@ -544,7 +541,7 @@ def main():
                 "elapsed_min": round((time.time() - t_start) / 60.0, 1),
             }
             print(
-                f"[stage4_grpo] step={step+1:3d}/{args.grpo_steps} | r={mean_r:.3f} (ma={moving_r:.3f}) | "
+                f"[stage4_grpo] step={step+1:3d}/{args.grpo_steps} | r={mean_r:.3f} (ma={moving_r:.3f}) | fatal={fatal_tr:.2f} | "
                 f"kl={total_kl:.4f} | gn={last_gn:.2f} | mix={mixed_groups}/{args.prompts_per_step} act={n_active}/{global_rollout_batch} | "
                 f"acc={acc_sum} | roll={t_rollout:.1f}s tot={dt_step:.1f}s | {rec['elapsed_min']:.1f}m",
                 flush=True,
@@ -555,21 +552,19 @@ def main():
                 wb_run.log({
                     "rl/mean_reward": rec["mean_reward"],
                     "rl/moving_reward": rec["moving_reward"],
+                    "rl/fatal_rate": fatal_tr,
                     "rl/pg_loss": rec["pg_loss"],
                     "rl/kl": rec["kl"],
                     "rl/grad_norm": rec["grad_norm"],
-                    "rl/active_trajs": n_active,
-                    "perf/rollout_sec": t_rollout,
-                    "perf/step_sec": dt_step,
-                    **{f"rl_train/{k}": v for k, v in acc_sum.items()},
+                    **{f"rl/acc_{k}": v for k, v in acc_sum.items()},
                 }, step=step + 1)
 
         if (step + 1) % args.eval_every == 0:
-            va, vr = run_val_eval(step + 1)
-            if is_main and ((va > best_val_acc) or (va == best_val_acc and vr >= best_val_r)):
-                best_val_acc, best_val_r = va, vr
-                save_checkpoint(policy, os.path.join(args.out_dir, "best.pt"), extra={"step": step + 1, "val_acc": va, "val_r": vr})
-                print(f"[stage4_grpo] Saved new best.pt (val_acc={va*100:.1f}%)", flush=True)
+            vacc, vr = run_val_eval(step + 1)
+            if (vacc > best_val_acc) or (vacc == best_val_acc and vr > best_val_r):
+                best_val_acc, best_val_r = vacc, vr
+                if is_main:
+                    save_checkpoint(policy, os.path.join(args.out_dir, "best.pt"), extra={"step": step + 1, "val_acc": best_val_acc})
             if world_size > 1:
                 dist.barrier()
 
@@ -579,22 +574,27 @@ def main():
             if world_size > 1:
                 dist.barrier()
 
-        stop_flag = torch.tensor([1 if (time.time() - t_start) / 3600.0 >= args.max_hours else 0], device=device, dtype=torch.int32)
+        elapsed_h = (time.time() - t_start) / 3600.0
+        stop_flag = 1 if elapsed_h >= args.max_hours else 0
         if world_size > 1:
-            dist.broadcast(stop_flag, src=0)
-        if stop_flag.item() > 0:
+            st_t = torch.tensor([stop_flag], device=device, dtype=torch.int32)
+            dist.broadcast(st_t, src=0)
+            stop_flag = int(st_t.item())
+        if stop_flag:
             if is_main:
-                print(f"[stage4_grpo] Reached max_hours={args.max_hours}h at step {step+1}. Stopping.", flush=True)
+                print(f"[stage4_grpo] Reached max_hours={args.max_hours:.2f} at step {step+1}. Finishing.", flush=True)
             break
 
-    final_acc, final_r = run_val_eval(last_step)
+    vacc, vr = run_val_eval(last_step)
+    if (vacc > best_val_acc) or (vacc == best_val_acc and vr > best_val_r):
+        best_val_acc, best_val_r = vacc, vr
+        if is_main:
+            save_checkpoint(policy, os.path.join(args.out_dir, "best.pt"), extra={"step": last_step, "val_acc": best_val_acc})
     if is_main:
-        save_checkpoint(policy, os.path.join(args.out_dir, "final.pt"), extra={"step": last_step, "val_acc": final_acc})
-        if final_acc >= best_val_acc:
-            save_checkpoint(policy, os.path.join(args.out_dir, "best.pt"), extra={"step": last_step, "val_acc": final_acc})
+        save_checkpoint(policy, os.path.join(args.out_dir, "final.pt"), extra={"step": last_step, "val_acc": vacc})
+        print(f"[stage4_grpo] COMPLETE! best_val_acc={best_val_acc*100:.1f}% | final_val_acc={vacc*100:.1f}%", flush=True)
         if wb_run is not None:
             wb_run.finish()
-        print(f"=== Stage 4 GRPO Complete | best_val_csp_acc={max(best_val_acc, final_acc)*100:.1f}% ===", flush=True)
     cleanup_distributed(world_size)
 
 

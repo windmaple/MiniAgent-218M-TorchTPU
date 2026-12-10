@@ -1,6 +1,6 @@
-# MiniAgent-218M (TorchTPU)
+# MiniAgent-218M (TorchTPU) - FrozenLake zero-contamination transfer
 
-From-scratch **218M-parameter agentic reasoning Transformer** trained end-to-end on an **8-chip Cloud TPU `v5litepod-8`** using **TorchTPU** (`torch_tpu==0.3.0`) across a 4-stage pipeline (**Base pre-training -> Mid-training & 2048 context extension + WSD decay -> Interactive non-Sudoku CSP SFT -> Pure on-policy multi-turn GRPO RL**) in **`19.12 hours`** total pure training (`<= 20.0h` budget, excluding data prep and evaluation). Evaluated zero-shot on a **strictly held-out Sudoku benchmark** (with zero Sudoku data in any training stage) and compared head-to-head against zero-truncation **Gemma 4 E2B-it**.
+From-scratch **218M-parameter agentic reasoning Transformer** trained end-to-end on an **8-chip Cloud TPU `v5litepod-8`** using **TorchTPU** (`torch_tpu==0.3.0`) across a 4-stage pipeline (**Base pre-training -> Mid-training & 2048 context extension + WSD decay -> Interactive non-FrozenLake spatial/MDP SFT -> Pure on-policy multi-turn GRPO RL**) in **`18.98 hours`** pure training (`19.65h` including an early `0.66h` diagnostic v1 post-training probe; strictly `<= 20.0h` budget, excluding data prep and evaluation). Evaluated zero-shot on a **strictly held-out 3-suite FrozenLake benchmark** (with zero FrozenLake data, zero `{S, F, H, G}` symbols, and zero FrozenLake terminology in any training stage) and compared head-to-head against zero-truncation **Gemma 4 E2B-it**.
 
 ![Training and evaluation summary](assets/training_and_eval_summary.png)
 
@@ -11,39 +11,49 @@ From-scratch **218M-parameter agentic reasoning Transformer** trained end-to-end
 
 ## 8-chip TorchTPU performance (`v5litepod-8`, `8 x 16 GiB` HBM, `1,576 TFLOPS BF16`)
 - **Multi-chip optimizations:** Single fused BF16 `torch.distributed._functional_collectives.all_reduce` over ICI (zero graph breaks inside `torch.compile`), 8-way sharded Muon Newton-Schulz, step-boundary sync (`torch.accelerator.synchronize()`), and **no activation checkpointing** (`grad_checkpoint_every=0`) during Stages 1-3 for near-50% pure MFU with zero recompute overhead.
-- **Stage 1 base pre-training (`T=1024, B/chip=8, CH=8, GA=4`, `262,144` global tok/step):** `489-496k tok/s` (**`47.0-47.6%` pure MFU**), `72-76%` HBM, `94.3-95.2%` duty cycle (`16.65B` tokens in `9.50h`; Val PPL: `FineWeb-Edu=19.42`, `Cosmopedia=6.75`, `FineMath=6.63`, `Code=2.41`, `Synthetic CSP=1.11`).
-- **Stage 2 mid-training & WSD decay (`T=2048, B/chip=4, CH=8, GA=4`, `262,144` global tok/step):** `449-459k tok/s` (**`48.7-49.9%` pure MFU**), `74.6%` HBM, `95.4%` duty cycle (`23.59B` cumulative tokens / `108 tok/param` in `4.32h`, full cosine decay to `0.05`; Val PPL: **`FineWeb-Edu=16.75`**, **`Cosmopedia=5.63`**, **`FineMath=5.32`**, **`Code=1.95`**, **`Synthetic CSP=1.07`**).
-- **Stage 3 interactive non-Sudoku CSP SFT (`T=2048, B/chip=4, CH=8, GA=2`, `131,072` tok/step):** `435k tok/s` (`2.0` epochs / `463.5M` tokens on `113,167` assistant-masked trajectories with unified `<tools>` formatting, `lr=5e-5` in `0.35h`; `val_loss -> 0.0176`).
-- **Stage 4 pure on-policy non-Sudoku CSP GRPO RL (`256` parallel multi-turn rollouts/step, `32/chip`, `T=1792`, `grad_checkpoint_every=1`):** Sequence-level GRPO with zero-variance group filtering, KL penalty (`kl_beta=0.06`, periodic ref refresh every `50` steps), and single on-policy gradient update per rollout batch. All `220` steps (`56,320` rollouts in `4.90h`, `+0.05h` initial 1-step OOM probe; `~75s/step`, `kl=0.026`); disjoint non-Sudoku CSP validation solve rate climbed from `68.8%` -> **`82.5%`** (`grid_set_ops` 4x4-9x9: `37.5%` -> **`100.0%`**, `futoshiki`: `87.5%` -> **`95.8%`**).
-- **Total pure training time:** **`19.12 hours`** (`19.07h` clean lineage, strictly `<= 20.0h`), tracked on [Weights & Biases](https://forge.coreweave.com/wandb/windmaple/miniagent-218m-sudoku-clean).
+- **Stage 1 base pre-training (`T=1024, B/chip=8, CH=8, GA=4`, `262,144` global tok/step):** `494k tok/s` median (**`47.3%` pure MFU**), `73.5%` HBM, `95.0-99.3%` duty cycle (`16.66B` tokens / `63,550` steps in `9.50h`; Val PPL: `FineWeb-Edu=19.11`, `Cosmopedia=6.85`, `FineMath=6.26`, `Code=2.31`).
+- **Stage 2 mid-training & WSD decay (`T=2048, B/chip=4, CH=8, GA=4`, `262,144` global tok/step):** `452k tok/s` median (**`49.1%` pure MFU**), `74-80%` HBM, `95.1-95.9%` duty cycle (`23.61B` cumulative tokens / `108 tok/param` across `26,500` steps in `4.34h`, full cosine decay to `0.05`; Val PPL: **`FineWeb-Edu=16.52`**, **`Cosmopedia=5.70`**, **`FineMath=5.06`**, **`Code=1.94`**).
+- **Stage 3 interactive non-FrozenLake spatial SFT (`T=2048, B/chip=4, CH=8, GA=2`, `131,072` tok/step):** `435k tok/s` (`2.5` epochs / `5,762` steps on `160,000` assistant-masked trajectories with role-randomized legends, shuffled JSON responses, and unified `<tools>` formatting, `lr=8e-5` in `0.60h`; `val_loss -> 0.0043`).
+- **Stage 4 pure on-policy non-FrozenLake spatial/MDP GRPO RL (`256` parallel multi-turn rollouts/step, `32/chip`, `T=1920`, `grad_checkpoint_every=1`):** Sequence-level GRPO with zero-variance group filtering, KL penalty (`kl_beta=0.06`, periodic ref refresh every `50` steps), fatal-hazard penalty (`-0.60`), dense progress shaping (`+0.35`), and single on-policy gradient update per rollout batch. Ran `99` steps (`25,344` rollouts in `4.54h`, `kl=0.004-0.011`, zero OOM); disjoint non-FrozenLake spatial validation climbed from `58.8%` -> **`62.5%`** (best at step `75`, fatal rate `25.0%` -> **`20.6%`**, `corridor_detour` `6x6-9x9`: `54.2%` -> **`66.7%`**, `grid_map_lookup`: **`100.0%`**).
+- **Total pure training time:** **`18.98 hours`** final 4-stage lineage (`19.65h` including an early `0.66h` v1 post-training diagnostic probe; strictly `<= 20.0h`), tracked on [Weights & Biases](https://forge.coreweave.com/wandb/windmaple/miniagent-218m-frozenlake-clean).
 
-## Zero-Sudoku anti-contamination design
-- **Web/math/code pre-training (`8.16B` tokens):** Every document containing `"sudoku"` (case-insensitive) was filtered out during tokenization across `FineWeb-Edu` (`5.0B` tok), `Cosmopedia-v2` (`1.6B` tok), `FineMath` (`1.4B` tok), and `Code` (`158M` tok), dropping `10,074` documents.
-- **Non-Sudoku CSP curriculum (`2.0B` synthetic traces + `113.2k` SFT seqs + Stage 4 RL):** Built around **7 strictly non-Sudoku constraint-satisfaction & grid-deduction environments** in [csp_envs.py](src/csp_envs.py):
-  - `grid_set_ops` (irregular non-box 4x4-9x9 groups, 5-12 blanks),
-  - `grid_set_ops_sparse` (irregular non-box 6x6 & 9x9 sparse grids with 14-44 blanks, teaching candidate-skipping of 2-3 candidate cells before locking onto naked/hidden singles),
-  - `futoshiki`, `kenken`, `graph_coloring`, `skyscrapers`, and `minesweeper`.
-- **Sudoku** was strictly held out and used **only** for zero-shot evaluation (`sudoku_eval.py`).
+## Zero-FrozenLake anti-contamination and transfer design
+- **Web/math/code pre-training (`8.16B` tokens):** Every document containing `"frozenlake"` or `"frozen lake"` (case-insensitive) was filtered out during tokenization across `FineWeb-Edu` (`5.0B` tok), `Cosmopedia-v2` (`1.6B` tok), `FineMath` (`1.4B` tok), and `Code` (`158M` tok).
+- **Non-FrozenLake spatial/MDP curriculum (`2.0B` synthetic pre-train tokens + `160k` SFT episodes + Stage 4 GRPO RL):** Built around **7 strictly non-FrozenLake grid/MDP environments** in [spatial_envs.py](src/spatial_envs.py):
+  - `grid_nav_det` (4x4-9x9 deterministic hazard grids),
+  - `corridor_detour` (6x6-9x9 non-greedy barrier-detour hazard grids),
+  - `stochastic_drift_mdp` (4x4-6x6 perpendicular-drift MDPs solved via exact value iteration),
+  - `windy_corridor_hard` (4x4-5x5 wall-bounce / narrow-corridor stochastic MDPs),
+  - `grid_map_lookup` (4x4-9x9 interior-coordinate safety verification),
+  - `key_door_maze` (4x4-7x7 two-phase subgoal planning), and
+  - `portal_grid_nav` (5x5-7x7 warp-pad instant re-localization).
+- **Zero symbol/vocabulary leakage:** All training environments strictly exclude `{'S', 'F', 'H', 'G', 's', 'f', 'h', 'g'}` from map legends and forbid the terms `frozen`, `lake`, `ice`, `hole`, and `slippery`.
+- **Key transfer enablers:**
+  1. **Role-swapping 50+ symbol alphabet:** Any non-`{S,F,H,G}` symbol can serve as safe, fatal, or goal across episodes, forcing the model to read and copy the prompt's `Legend:` verbatim instead of memorizing fixed letters.
+  2. **Shuffled JSON tool responses with trailing booleans:** Placing `"solved": false` before trailing boolean keys (e.g., `"drifted": true`, `"deflected": true`) prevents the model from mistaking unseen trailing booleans like FrozenLake's `"slipped": true` for episode completion.
+  3. **Compact 3-outcome stochastic `<think>` traces:** Explicitly evaluates all 4 candidate actions over their 3 stochastic outcomes (intended + perpendicular left/right) within ~170-200 tokens/turn so zero turns clip at `max_new_tokens=256`.
+- **FrozenLake** was strictly held out and used **only** for zero-shot evaluation (`frozenlake_eval.py`).
 
-## Strictly held-out zero-shot Sudoku progression and fair comparison vs. Gemma 4 E2B-it
+## Strictly held-out zero-shot FrozenLake progression and fair comparison vs. Gemma 4 E2B-it
 
-Evaluated on identical held-out Sudoku boards and seeds (`10000`, `20000`, `30000`, `40000`). For a fair comparison, **Gemma 4 E2B-it** (`5.1B` total / `E2B` effective params) was evaluated with **native thinking (`enable_thinking=True`)**, **native tool calling (`tools=[place]`)**, an **`8,192`-token input window**, and a **`16,384`-token per-turn output budget** (`batch_size=1`, no history trimming), achieving **strictly zero truncations (`0/80` episodes, `100.0%` format rate)** across all 4 suites:
+Evaluated on identical held-out Gymnasium-style FrozenLake seeds (`70000+`, `80000+`, `90000+`). For a fair comparison, **Gemma 4 E2B-it** (`5.1B` total / `~2.3B` effective params) was evaluated with **native thinking (`enable_thinking=True`)**, **native tool calling (`tools=[move]`)**, `batch_size=1`, no history trimming, and a `6,144`-token per-turn output cap, achieving **strictly zero truncations (`0/96` episodes, `100.0%` format rate)** across all 3 suites. `best.pt` was selected strictly on non-FrozenLake spatial validation; `final.pt` is the unweighted final GRPO step checkpoint:
 
-| Held-out Sudoku suite | `stage1_base` | `stage2_midtrain` | `stage3_sft` | **`MiniAgent-218M`** *(`stage4_grpo`, zero Sudoku, `<=256` tok/turn)* | **`Gemma 4 E2B-it`** *(native think + tools, `<=16384` tok/turn, `0` trunc)* |
-| :--- | :---: | :---: | :---: | :---: | :---: |
-| **4x4 full play** (`7` blanks) | `37.5%` solve | `95.3%` solve | `98.4%` solve | `96.9%` solve (`98.2%` valid, `med 95` tok/turn) | **`100.0%`** solve (`96.6%` valid, `med 528` tok/turn, `0/16` trunc) |
-| **6x6 full play** (`10` blanks) | `0.0%` solve | `62.5%` solve | `53.1%` solve | **`93.8%`** solve (`98.1%` valid, `med 136` tok/turn) | **`93.8%`** solve (`91.8%` valid, `med 1,019` tok/turn, `0/16` trunc) |
-| **9x9 easy full play** (`10` blanks) | `0.0%` solve | `95.0%` solve | `47.5%` solve | **`95.0%`** solve (`98.0%` valid, `med 163` tok/turn) | `93.8%` solve (`91.7%` valid, `med 1,230` tok/turn, `0/16` trunc) |
-| **9x9 medium deduce** (`36` blanks) | `54.2%` exact | `49.0%` exact | `60.4%` exact | `66.7%` exact (`84.2%` valid, `med 175` tok/turn) | **`96.9%`** exact (`100.0%` valid, `med 2,107` tok/turn, `0/32` trunc) |
+| Held-out FrozenLake suite | `stage1_base` | `stage2_midtrain` | `stage3_sft` | **`MiniAgent-218M`** *(`stage4_grpo best.pt`, `n=64`)* | **`MiniAgent-218M`** *(`stage4_grpo final.pt`, `n=64`)* | **`Gemma 4 E2B-it`** *(native think + tools, `0/96` trunc, `n=32`)* |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **4x4 deterministic** | `0.0%` (`67.2%` hole) | `23.4%` (`76.6%` hole) | **`100.0%`** (`0.0%` hole) | **`100.0%`** (`0.0%` hole, `6.00` steps) | **`100.0%`** (`0.0%` hole, `6.00` steps) | `93.8%` (`6.3%` hole, `6.27` steps, `med 240` tok) |
+| **8x8 deterministic** | `0.0%` (`32.8%` hole) | `7.8%` (`92.2%` hole) | `37.5%` (`62.5%` hole) | `56.3%` (`43.8%` hole, `14.33` steps) | `54.7%` (`45.3%` hole, `14.34` steps) | **`71.9%`** (`28.1%` hole, `15.43` steps, `med 315` tok) |
+| **4x4 slippery (stochastic)** | `0.0%` (`10.9%` hole) | `0.0%` (`9.4%` hole) | `48.4%` (`14.1%` hole) | `54.7%` (`15.6%` hole, `15.89` steps) | **`57.8%`** (`14.1%` hole, `15.65` steps) | `40.6%` (`53.1%` hole, `15.31` steps, `med 347` tok) |
+| **3-suite macro average** | `0.0%` | `10.4%` | `62.0%` | `70.3%` (`100%` fmt) | **`70.8%`** (`100%` fmt) | `68.8%` (`100%` fmt, `0/96` trunc) |
 
 - **Key takeaways:**
-  - Despite being **~23x smaller** in total parameters and never seeing Sudoku during training, `MiniAgent-218M` matches or edges out zero-truncation **Gemma 4 E2B-it** on both larger multi-turn full-play suites (**`93.8%`** tie on 6x6 with `+6.3pp` higher valid-move rate; **`95.0%`** vs. `93.8%` = **`+1.2pp`** win on 9x9 Easy with `+6.3pp` higher valid-move rate) and hits **`96.9%`** on 4x4, using **5.6-7.5x fewer tokens per turn**.
-  - Adding `grid_set_ops_sparse` (irregular non-box 24-44 blank grids with explicit candidate skipping) + 23.6B pre-training tokens pushed `MiniAgent-218M` to **`66.7%`** exact 1st-move accuracy on 36-blank **9x9 Medium Deduce** (outperforming even our 1.5x larger `MiniAgent-321M`'s `63.5%`), while **Gemma 4 E2B-it** still wins decisively (**`96.9%`**, `0/32` trunc) when allowed ~2,107 thinking tokens per move.
-  - Stage 4 on-policy GRPO RL provided massive zero-shot lifts over SFT: **`+40.6pp`** on 6x6 (`53.1% -> 93.8%`), **`+47.5pp`** on 9x9 Easy (`47.5% -> 95.0%`), and **`+6.3pp`** on 9x9 Medium (`60.4% -> 66.7%`).
+  - Despite being **~23x smaller in total parameters** (`~11x` smaller effective) and never seeing FrozenLake, `{S, F, H, G}`, or slippery-ice vocabulary during training, **`MiniAgent-218M` outperforms zero-truncation Gemma 4 E2B-it on overall 3-suite macro average (`70.3%` `best.pt` / `70.8%` `final.pt` vs. `68.8%`)**.
+  - **Perfect 4x4 deterministic play:** `MiniAgent-218M` solves **`64/64` (`100.0%`, `0.0%` hole falls)** in exact shortest-path length (`6.00` avg steps), beating Gemma 4 E2B-it (`93.8%`) by **`+6.3pp`**.
+  - **Large win on stochastic 4x4 slippery:** Explicit 3-outcome risk reasoning + value-iteration MDPs drive `MiniAgent-218M` to **`54.7%` (`best.pt`) / `57.8%` (`final.pt`)** with only **`14.1-15.6%` hole falls**, beating Gemma 4 E2B-it (`40.6%`, `53.1%` hole falls) by **`+14.1` to `+17.2pp`** while using ~1.7x fewer tokens/turn (`201` vs `347` median).
+  - **Strong Stage 4 GRPO RL transfer lift:** Pure on-policy GRPO on non-FrozenLake spatial/MDP envs added **`+18.8pp`** on held-out `8x8 det` (`37.5% -> 56.3%`) and **`+6.3` to `+9.4pp`** on `4x4 slippery` (`48.4% -> 54.7% / 57.8%`), while Gemma 4 E2B-it still leads on `8x8 det` (`71.9%` vs. `56.3%`).
 
 ## Repository structure (`src/`)
 - `config.py`, `model.py`, `tokenizer_utils.py` - `MiniAgent-218M` architecture (`16L x 1024`, `d_ff=2560`, `8Q/2KV` GQA, RoPE/QK-Norm, optional activation checkpointing, chunked CE loss, last-token prefill logits projection) and unified `<tools>` chat/tool formatting.
-- `csp_envs.py`, `prepare_data.py`, `train_grpo_csp.py` - 7 strictly non-Sudoku CSP/grid-deduction environments (including `grid_set_ops_sparse`), `"sudoku"`-filtered web/CSP/SFT data prep, and 8-chip on-policy CSP GRPO RL trainer.
+- `spatial_envs.py`, `prepare_spatial_data.py`, `train_grpo_spatial.py` - 7 strictly non-FrozenLake spatial/MDP environments (role-swapping 50+ symbol alphabet, shuffled JSON responses, value-iteration stochastic MDPs), parallel data prep (`2.0B` tokens + `160k` SFT), and 8-chip on-policy spatial GRPO RL trainer.
 - `train_pretrain.py`, `train_sft.py` - Multi-chip Stage 1-2 pre-training/mid-training (8-way sharded Muon + AdamW, WSD schedule) and Stage 3 assistant-masked SFT.
-- `generation.py`, `sudoku_eval.py`, `eval_gemma4_notrunc.py` - Dual-bucket static KV-cache TPU generator, strictly held-out 4-suite Sudoku evaluation harness, and zero-truncation Gemma 4 E2B-it native thinking + tool-calling baseline.
+- `generation.py`, `frozenlake_eval.py`, `eval_gemma4_frozenlake.py` - Dual-bucket static KV-cache TPU generator, strictly held-out 3-suite FrozenLake evaluation harness, and zero-truncation Gemma 4 E2B-it native thinking + tool-calling baseline.
 - `tpu_dist.py`, `launch_tpu.py` - 8-chip TorchTPU launcher (`set_tpu_launch_env`), fused BF16 `funcol.all_reduce`, and multi-chip `tpu-info` telemetry.
