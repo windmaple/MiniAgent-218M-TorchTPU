@@ -14,7 +14,7 @@ try:
 except ImportError:
     wandb = None
 
-from model import MiniAgentGPT, load_checkpoint, save_checkpoint
+from model import MiniAgentGPT, chunked_ce_loss_and_grads, load_checkpoint, save_checkpoint
 from tpu_dist import (
     broadcast_model,
     cleanup_distributed,
@@ -73,6 +73,7 @@ def main():
     parser.add_argument("--batch_size", type=int, default=10)
     parser.add_argument("--ce_chunks", type=int, default=10)
     parser.add_argument("--grad_accum", type=int, default=7)
+    parser.add_argument("--grad_checkpoint_every", type=int, default=0)
     parser.add_argument("--epochs", type=float, default=2.0)
     parser.add_argument("--max_steps", type=int, default=0)
     parser.add_argument("--lr", type=float, default=1.5e-4)
@@ -115,6 +116,7 @@ def main():
 
     model, _ = load_checkpoint(args.init_from, device, max_seq_len=max(3072, seq_len))
     model.cfg.ce_chunks = args.ce_chunks
+    model.cfg.grad_checkpoint_every = args.grad_checkpoint_every
     model.cfg.z_loss_weight = 5e-5
     broadcast_model(model, world_size)
 
@@ -183,7 +185,18 @@ def main():
     compiled_zero = torch.compile(_zero_grads, backend="tpu", dynamic=False)
     compiled_clip = torch.compile(_clip_grads, backend="tpu", dynamic=False)
     compiled_step = torch.compile(opt.step, backend="tpu", dynamic=False)
-    compiled_train = torch.compile(model, backend="tpu", dynamic=False)
+    compiled_hidden = torch.compile(model.forward_hidden, backend="tpu", dynamic=False)
+    inv_grad_accum = 1.0 / float(args.grad_accum)
+    ce_chunks = max(1, int(model.cfg.ce_chunks))
+    z_loss_w = float(model.cfg.z_loss_weight)
+
+    @torch.no_grad()
+    def _ce_fwd_bwd(x_det: torch.Tensor, w_det: torch.Tensor, w_grad: torch.Tensor, y: torch.Tensor):
+        return chunked_ce_loss_and_grads(
+            x_det, w_det, w_grad, y, chunks=ce_chunks, z_loss_weight=z_loss_w, grad_scale=inv_grad_accum
+        )
+
+    compiled_ce_fwd_bwd = torch.compile(_ce_fwd_bwd, backend="tpu", dynamic=False)
     compiled_eval = torch.compile(lambda x, y: model(x, y), backend="tpu", dynamic=False)
 
     model.eval()
@@ -216,9 +229,12 @@ def main():
             x = torch.from_numpy(np.asarray(train_x[idxs], dtype=np.int64)).to(device)
             y = torch.from_numpy(np.asarray(train_y[idxs], dtype=np.int64)).to(device)
             with torch.amp.autocast("tpu", dtype=torch.bfloat16):
-                loss = compiled_train(x, y) / args.grad_accum
-            loss.backward()
-            step_loss = step_loss + loss.detach()
+                h = compiled_hidden(x)
+                loss_scaled, dh = compiled_ce_fwd_bwd(
+                    h.detach(), model.output_weight.detach(), model.output_weight.grad, y
+                )
+            h.backward(dh)
+            step_loss = step_loss + loss_scaled
 
         lr_mult = get_cosine_lr_mult(step, max_steps, warmup_steps, args.min_lr_ratio)
         lr_t.fill_(args.lr * lr_mult)

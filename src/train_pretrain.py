@@ -21,7 +21,7 @@ except ImportError:
     wandb = None
 
 from config import ModelConfig
-from model import MiniAgentGPT, load_checkpoint, save_checkpoint
+from model import MiniAgentGPT, chunked_ce_loss_and_grads, load_checkpoint, save_checkpoint
 from tpu_dist import (
     broadcast_model,
     cleanup_distributed,
@@ -500,34 +500,51 @@ def main():
         world_size=world_size,
     )
 
-    compiled_train = torch.compile(model, backend="tpu", dynamic=False)
+    compiled_hidden = torch.compile(model.forward_hidden, backend="tpu", dynamic=False)
+    inv_grad_accum = 1.0 / float(args.grad_accum)
+    ce_chunks = max(1, int(model.cfg.ce_chunks))
+    z_loss_w = float(model.cfg.z_loss_weight)
+
+    @torch.no_grad()
+    def _ce_fwd_bwd(x_det: torch.Tensor, w_det: torch.Tensor, w_grad: torch.Tensor, y: torch.Tensor):
+        return chunked_ce_loss_and_grads(
+            x_det, w_det, w_grad, y, chunks=ce_chunks, z_loss_weight=z_loss_w, grad_scale=inv_grad_accum
+        )
+
+    compiled_ce_fwd_bwd = torch.compile(_ce_fwd_bwd, backend="tpu", dynamic=False)
     compiled_eval = torch.compile(lambda x, y: model(x, y), backend="tpu", dynamic=False)
 
     t_start = time.time()
     t_interval = t_start
     interval_steps = 0
-    eval_domains = [d for d in ["fineweb_edu", "cosmopedia", "finemath", "code", "synthetic_general", "synthetic_csp"] if os.path.exists(os.path.join(args.shards_root, d, "val.bin"))]
+    eval_domains = [d for d in weights.keys() if os.path.exists(os.path.join(args.shards_root, d, "val.bin"))]
 
     step = start_step
+    next_batches = [loader.next_batch(args.batch_size) for _ in range(args.grad_accum)]
     for step in range(start_step, args.max_steps):
         model.train()
         optimizer.zero_grad()
         step_loss = torch.zeros((), device=device, dtype=torch.float32)
 
-        for _ in range(args.grad_accum):
-            x_cpu, y_cpu = loader.next_batch(args.batch_size)
+        for x_cpu, y_cpu in next_batches:
             x = x_cpu.to(device)
             y = y_cpu.to(device)
             with torch.amp.autocast("tpu", dtype=torch.bfloat16):
-                loss = compiled_train(x, y) / args.grad_accum
-            loss.backward()
-            step_loss = step_loss + loss.detach()
+                h = compiled_hidden(x)
+                loss_scaled, dh = compiled_ce_fwd_bwd(
+                    h.detach(), model.output_weight.detach(), model.output_weight.grad, y
+                )
+            h.backward(dh)
+            step_loss = step_loss + loss_scaled
 
         lr_mult = get_lr_mult(
             step, args.max_steps, args.warmup_steps, args.decay_steps, args.min_lr_ratio,
             start_step=start_step, resume_warmup=args.resume_warmup if args.resume else 0,
         )
         grad_norm = optimizer.step(lr_mult)
+        # Overlap CPU memmap batch preparation with TPU execution before step-boundary sync
+        if step + 1 < args.max_steps:
+            next_batches = [loader.next_batch(args.batch_size) for _ in range(args.grad_accum)]
         # Step-boundary sync prevents async queue HBM buildup on 16 GiB v5e chips (~4x speedup)
         torch.accelerator.synchronize()
         tokens_seen += toks_per_step

@@ -130,6 +130,70 @@ class TransformerBlock(nn.Module):
         return x, k_cache, v_cache
 
 
+@torch.no_grad()
+def chunked_ce_loss_and_grads(
+    x: torch.Tensor,
+    w: torch.Tensor,
+    w_grad: torch.Tensor,
+    targets: torch.Tensor,
+    chunks: int,
+    z_loss_weight: float = 1e-4,
+    grad_scale: float = 1.0,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Zero-recompute, graph-break-free chunked Cross-Entropy + Z-loss forward & analytical backward.
+
+    Meant to be wrapped in torch.compile(backend="tpu", dynamic=False) separately from
+    model.forward_hidden() so XLA never retains more than one chunk of [N_chunk, V] float32 logits
+    in HBM while accumulating dW directly into w_grad and returning (scaled_loss, dX).
+    """
+    x_flat = x.reshape(-1, x.size(-1))
+    t_flat = targets.reshape(-1)
+    valid_mask = t_flat != -100
+    num_valid = valid_mask.sum().clamp(min=1).float()
+
+    xs = x_flat.chunk(chunks, dim=0)
+    ts = t_flat.chunk(chunks, dim=0)
+    ms = valid_mask.chunk(chunks, dim=0)
+
+    total_ce = torch.zeros((), device=x.device, dtype=torch.float32)
+    total_z = torch.zeros((), device=x.device, dtype=torch.float32)
+    use_z = z_loss_weight > 0.0
+
+    w_proj = w.to(x_flat.dtype)
+    dw = torch.zeros(w.shape, device=w.device, dtype=torch.float32)
+    dx_parts = []
+    inv_n_scaled = grad_scale / num_valid
+
+    for xc, tc, mc in zip(xs, ts, ms):
+        logits = F.linear(xc, w_proj).float()
+        lse = torch.logsumexp(logits, dim=-1)
+        safe_tc = tc.clamp(min=0)
+        tgt_logits = logits.gather(-1, safe_tc.unsqueeze(-1)).squeeze(-1)
+        mcf = mc.float()
+        total_ce = total_ce + ((lse - tgt_logits) * mcf).sum()
+        if use_z:
+            total_z = total_z + (lse.pow(2) * mcf).sum()
+
+        probs = torch.exp(logits - lse.unsqueeze(-1))
+        if use_z:
+            dlogits = probs * (1.0 + 2.0 * z_loss_weight * lse).unsqueeze(-1)
+        else:
+            dlogits = probs
+        one_hot_neg = -torch.ones((xc.size(0), 1), device=x.device, dtype=torch.float32)
+        dlogits = dlogits.scatter_add(-1, safe_tc.unsqueeze(-1), one_hot_neg)
+        scale = (mcf * inv_n_scaled).unsqueeze(-1)
+        dlogits_proj = (dlogits * scale).to(x_flat.dtype)
+        dx_parts.append(dlogits_proj @ w_proj)
+        dw = dw + (dlogits_proj.T @ xc).float()
+
+    w_grad.add_(dw.to(w_grad.dtype))
+    loss = total_ce / num_valid
+    if use_z:
+        loss = loss + z_loss_weight * (total_z / num_valid)
+    dx = torch.cat(dx_parts, dim=0).view_as(x)
+    return loss * grad_scale, dx
+
+
 class MiniAgentGPT(nn.Module):
     def __init__(self, cfg: ModelConfig):
         super().__init__()
@@ -194,19 +258,18 @@ class MiniAgentGPT(nn.Module):
         t_flat = targets.reshape(-1)
         valid_mask = t_flat != -100
         num_valid = valid_mask.sum().clamp(min=1).float()
-
         chunks = max(1, self.cfg.ce_chunks)
         xs = x_flat.chunk(chunks, dim=0)
         ts = t_flat.chunk(chunks, dim=0)
         ms = valid_mask.chunk(chunks, dim=0)
 
-        w = self.output_weight
+        w_proj = self.output_weight.to(x_flat.dtype)
         total_ce = torch.zeros((), device=x.device, dtype=torch.float32)
         total_z = torch.zeros((), device=x.device, dtype=torch.float32)
         use_z = self.cfg.z_loss_weight > 0.0
 
         for xc, tc, mc in zip(xs, ts, ms):
-            logits = F.linear(xc, w).float()
+            logits = F.linear(xc, w_proj).float()
             safe_tc = tc.clamp(min=0)
             ce_vec = F.cross_entropy(logits, safe_tc, reduction="none")
             mcf = mc.float()
