@@ -266,7 +266,7 @@ def main():
     parser.add_argument("--max_input_length", type=int, default=8192)
     parser.add_argument("--batch_size", type=int, default=1)
     parser.add_argument("--suites", type=str, default="", help="Optional comma-separated subset of suites to re-run and merge")
-    parser.add_argument("--out_json", type=str, default=os.path.expanduser("~/data/sudoku_218m/eval/sudoku_gemma4_e2b_notrunc.json"))
+    parser.add_argument("--out_json", type=str, default=os.path.expanduser("~/data/sudoku_gemma3_270m/eval/sudoku_gemma4_e2b_notrunc.json"))
     args = parser.parse_args()
 
     rank, world_size, local_rank, device = init_tpu_distributed()

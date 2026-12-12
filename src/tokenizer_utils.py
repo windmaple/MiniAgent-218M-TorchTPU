@@ -6,10 +6,10 @@ from huggingface_hub import hf_hub_download
 from tokenizers import Tokenizer
 
 DEFAULT_SYSTEM_PROMPT = (
-    "You are MiniAgent, a helpful AI assistant capable of step-by-step reasoning and tool use."
+    "You are a helpful AI assistant capable of step-by-step reasoning and tool use."
 )
 
-TOOL_SYSTEM_TEMPLATE = """You are MiniAgent, a helpful AI assistant capable of step-by-step reasoning and tool use.
+TOOL_SYSTEM_TEMPLATE = """You are a helpful AI assistant capable of step-by-step reasoning and tool use.
 
 Available tools:
 <tools>
@@ -24,31 +24,55 @@ If no available tool can help or required parameters are missing, reply directly
 
 
 class MiniAgentTokenizer:
-    EOT_TOKEN = "<|endoftext|>"
-    IM_START_TOKEN = "<|im_start|>"
-    IM_END_TOKEN = "<|im_end|>"
+    """Official Gemma 3 270M SentencePiece BPE tokenizer (vocab_size=262,144)."""
 
-    def __init__(self, tok_dir: str = os.path.expanduser("~/data/miniagent/tokenizer")):
+    PAD_TOKEN = "<pad>"
+    EOT_TOKEN = "<eos>"
+    BOS_TOKEN = "<bos>"
+    UNK_TOKEN = "<unk>"
+    IM_START_TOKEN = "<start_of_turn>"
+    IM_END_TOKEN = "<end_of_turn>"
+    MODEL_VOCAB_SIZE = 262144
+
+    def __init__(self, tok_dir: str = os.path.expanduser("~/data/sudoku_gemma3_270m/tokenizer")):
         os.makedirs(tok_dir, exist_ok=True)
         local_tok = os.path.join(tok_dir, "tokenizer.json")
         if not os.path.exists(local_tok):
-            dl = hf_hub_download("HuggingFaceTB/SmolLM2-360M-Instruct", "tokenizer.json")
+            dl = hf_hub_download("unsloth/gemma-3-270m-it", "tokenizer.json")
             with open(dl, "rb") as src, open(local_tok, "wb") as dst:
                 dst.write(src.read())
         self.tok = Tokenizer.from_file(local_tok)
-        self.vocab_size = self.tok.get_vocab_size()
+        self.vocab_size = self.MODEL_VOCAB_SIZE
+        self.pad_id = self.tok.token_to_id(self.PAD_TOKEN)
         self.eot_id = self.tok.token_to_id(self.EOT_TOKEN)
+        self.bos_id = self.tok.token_to_id(self.BOS_TOKEN)
+        self.unk_id = self.tok.token_to_id(self.UNK_TOKEN)
         self.im_start_id = self.tok.token_to_id(self.IM_START_TOKEN)
         self.im_end_id = self.tok.token_to_id(self.IM_END_TOKEN)
-        assert self.eot_id == 0 and self.im_start_id == 1 and self.im_end_id == 2, (
-            f"Unexpected special IDs: eot={self.eot_id}, start={self.im_start_id}, end={self.im_end_id}"
+        assert (
+            self.pad_id == 0
+            and self.eot_id == 1
+            and self.bos_id == 2
+            and self.unk_id == 3
+            and self.im_start_id == 105
+            and self.im_end_id == 106
+        ), (
+            f"Unexpected Gemma 3 special IDs: pad={self.pad_id}, eos={self.eot_id}, "
+            f"bos={self.bos_id}, unk={self.unk_id}, start={self.im_start_id}, end={self.im_end_id}"
         )
 
+    def _sanitize_ids(self, ids: List[int]) -> List[int]:
+        vmax = self.vocab_size
+        # Guard against multimodal-only token id 262144 (<image_soft_token>) outside text vocab [0, 262143]
+        if any(t >= vmax for t in ids):
+            return [t if t < vmax else self.unk_id for t in ids]
+        return ids
+
     def encode(self, text: str) -> List[int]:
-        return self.tok.encode(text, add_special_tokens=False).ids
+        return self._sanitize_ids(self.tok.encode(text, add_special_tokens=False).ids)
 
     def encode_batch(self, texts: List[str]) -> List[List[int]]:
-        return [e.ids for e in self.tok.encode_batch(texts, add_special_tokens=False)]
+        return [self._sanitize_ids(e.ids) for e in self.tok.encode_batch(texts, add_special_tokens=False)]
 
     def decode(self, ids: List[int], skip_special_tokens: bool = False) -> str:
         return self.tok.decode(ids, skip_special_tokens=skip_special_tokens)
@@ -115,7 +139,6 @@ class MiniAgentTokenizer:
             end_ids = [self.im_end_id] + nl_ids
 
             if role == "assistant":
-                # Loss on assistant content + <|im_end|> (not on header or trailing newline)
                 ids.extend(header_ids)
                 mask.extend([0] * len(header_ids))
                 ids.extend(content_ids)

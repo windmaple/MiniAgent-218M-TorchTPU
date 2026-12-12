@@ -24,7 +24,7 @@ except ImportError:
 
 from csp_envs import fmt_tool_resp, make_csp_env
 from generation import BatchedTPUGenerator
-from model import load_checkpoint, save_checkpoint
+from model import grpo_one_chunk_fwd_bwd, load_checkpoint, lp_one_chunk, save_checkpoint
 from tokenizer_utils import MiniAgentTokenizer, parse_tool_calls
 from tpu_dist import (
     broadcast_model,
@@ -139,15 +139,16 @@ def build_trajectory_tensor(
     ep_ids: List[int] = []
     ep_mask: List[float] = []
     sys_added = False
+    nl_ids = tok.encode("\n")
     for m in msgs:
         role = m["role"]
         content = m["content"]
         if role == "system" and tools and not sys_added:
             sys_added = True
             content = tok.format_system_prompt(tools=tools, custom_system=content)
-        h_ids = tok.encode(f"<|im_start|>{role}\n")
+        h_ids = [tok.im_start_id] + tok.encode(f"{role}\n")
         b_ids = tok.encode(content)
-        t_ids = tok.encode("<|im_end|>\n")
+        t_ids = [tok.im_end_id] + nl_ids
         ep_ids.extend(h_ids)
         ep_mask.extend([0.0] * len(h_ids))
         ep_ids.extend(b_ids)
@@ -182,31 +183,33 @@ def build_trajectory_tensor(
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--init_from", type=str, required=True)
-    parser.add_argument("--out_dir", type=str, default=os.path.expanduser("~/data/sudoku_218m/checkpoints/stage4_grpo"))
-    parser.add_argument("--log_file", type=str, default=os.path.expanduser("~/data/sudoku_218m/logs/stage4_grpo.jsonl"))
+    parser.add_argument("--out_dir", type=str, default=os.path.expanduser("~/data/sudoku_gemma3_270m/checkpoints/stage4_grpo"))
+    parser.add_argument("--log_file", type=str, default=os.path.expanduser("~/data/sudoku_gemma3_270m/logs/stage4_grpo.jsonl"))
     parser.add_argument("--grpo_steps", type=int, default=200)
     parser.add_argument("--prompts_per_step", type=int, default=32)
     parser.add_argument("--group_size", type=int, default=8)
-    parser.add_argument("--train_batch_size", type=int, default=8)
-    parser.add_argument("--train_seq_len", type=int, default=1536)
-    parser.add_argument("--prefill_len", type=int, default=1344)
-    parser.add_argument("--max_new_tokens", type=int, default=192)
+    parser.add_argument("--train_batch_size", type=int, default=4)
+    parser.add_argument("--train_seq_len", type=int, default=1792)
+    parser.add_argument("--prefill_len", type=int, default=1536)
+    parser.add_argument("--max_new_tokens", type=int, default=256)
+    parser.add_argument("--lp_chunks", type=int, default=16)
+    parser.add_argument("--grad_checkpoint_every", type=int, default=1)
     parser.add_argument("--temperature", type=float, default=0.85)
     parser.add_argument("--top_p", type=float, default=0.95)
-    parser.add_argument("--lr", type=float, default=8.0e-6)
-    parser.add_argument("--kl_beta", type=float, default=0.04)
+    parser.add_argument("--lr", type=float, default=5.0e-6)
+    parser.add_argument("--kl_beta", type=float, default=0.06)
     parser.add_argument("--clip_eps", type=float, default=0.2)
     parser.add_argument("--clip_eps_high", type=float, default=0.28)
-    parser.add_argument("--ref_refresh_every", type=int, default=60)
+    parser.add_argument("--ref_refresh_every", type=int, default=50)
     parser.add_argument("--grad_clip", type=float, default=0.5)
-    parser.add_argument("--eval_every", type=int, default=20)
-    parser.add_argument("--save_every", type=int, default=40)
-    parser.add_argument("--max_hours", type=float, default=3.2)
+    parser.add_argument("--eval_every", type=int, default=15)
+    parser.add_argument("--save_every", type=int, default=30)
+    parser.add_argument("--max_hours", type=float, default=4.5)
     parser.add_argument("--seed", type=int, default=777)
-    parser.add_argument("--wandb_project", type=str, default="miniagent-218m-sudoku-clean")
-    parser.add_argument("--wandb_group", type=str, default="miniagent-218m-v5e8")
-    parser.add_argument("--wandb_run_id", type=str, default="miniagent218m_v5e8_stage4_grpo")
-    parser.add_argument("--wandb_dir", type=str, default=os.path.expanduser("~/data/sudoku_218m/wandb"))
+    parser.add_argument("--wandb_project", type=str, default="gemma3-270m-sudoku-scratch")
+    parser.add_argument("--wandb_group", type=str, default="gemma3-270m-v5e8")
+    parser.add_argument("--wandb_run_id", type=str, default="gemma3_270m_stage4_grpo")
+    parser.add_argument("--wandb_dir", type=str, default=os.path.expanduser("~/data/sudoku_gemma3_270m/wandb"))
     args = parser.parse_args()
 
     rank, world_size, local_rank, device = init_tpu_distributed()
@@ -249,8 +252,8 @@ def main():
         print(f"[W&B] Stage 4 GRPO URL: {wb_run.url}", flush=True)
 
     policy, _ = load_checkpoint(args.init_from, device, max_seq_len=2048)
-    policy.cfg.grad_checkpoint = True
-    policy.cfg.grad_checkpoint_every = 1
+    policy.cfg.grad_checkpoint = args.grad_checkpoint_every > 0
+    policy.cfg.grad_checkpoint_every = args.grad_checkpoint_every
     ref_model, _ = load_checkpoint(args.init_from, device, max_seq_len=2048)
     ref_model = ref_model.to(torch.bfloat16).eval()
     for p in ref_model.parameters():
@@ -265,6 +268,8 @@ def main():
         batch_size=local_rollout_batch,
         prefill_len=args.prefill_len,
         max_new_tokens=args.max_new_tokens,
+        eos_ids=(tok.eot_id, tok.im_end_id),
+        pad_id=tok.pad_id,
         small_batch_size=small_b,
     )
 
@@ -295,13 +300,41 @@ def main():
     compiled_clip = torch.compile(_clip_grads, backend="tpu", dynamic=False)
     compiled_opt_step = torch.compile(opt.step, backend="tpu", dynamic=False)
 
-    lp_chunks = max(4, args.train_batch_size)
-    compiled_policy_lp = torch.compile(
-        lambda x, y: policy.compute_per_token_logprobs(x, y, chunks=lp_chunks), backend="tpu", dynamic=False
+    lp_chunks = max(1, int(args.lp_chunks))
+    assert (args.train_batch_size * args.train_seq_len) % lp_chunks == 0, (
+        f"train_B*T ({args.train_batch_size * args.train_seq_len}) must be divisible by lp_chunks ({lp_chunks})"
     )
-    compiled_ref_lp = torch.compile(
-        lambda x, y: ref_model.compute_per_token_logprobs(x, y, chunks=lp_chunks), backend="tpu", dynamic=False
-    )
+    grpo_n_chunk = (args.train_batch_size * args.train_seq_len) // lp_chunks
+    compiled_policy_hidden = torch.compile(policy.forward_hidden, backend="tpu", dynamic=False)
+    compiled_ref_hidden = torch.compile(ref_model.forward_hidden, backend="tpu", dynamic=False)
+    compiled_lp_chunk = torch.compile(lp_one_chunk, backend="tpu", dynamic=False)
+    grpo_c_idxs = [torch.tensor(i, device=device, dtype=torch.int32) for i in range(lp_chunks)]
+
+    @torch.no_grad()
+    def _compute_lp(hidden_fn, mdl, xb: torch.Tensor, yb: torch.Tensor) -> torch.Tensor:
+        with torch.amp.autocast("tpu", dtype=torch.bfloat16):
+            h = hidden_fn(xb)
+        h_3d = h.to(torch.bfloat16).reshape(lp_chunks, grpo_n_chunk, mdl.cfg.d_model)
+        t_2d = yb.clamp(min=0).reshape(lp_chunks, grpo_n_chunk)
+        w_bf16 = mdl.output_weight.detach().to(torch.bfloat16)
+        lp_2d = torch.empty((lp_chunks, grpo_n_chunk), device=device, dtype=torch.float32)
+        for ci in grpo_c_idxs:
+            compiled_lp_chunk(h_3d, t_2d, ci, w_bf16, lp_2d)
+        return lp_2d.view(xb.shape[0], xb.shape[1])
+
+    compiled_policy_lp = lambda x, y: _compute_lp(compiled_policy_hidden, policy, x, y)
+    compiled_ref_lp = lambda x, y: _compute_lp(compiled_ref_hidden, ref_model, x, y)
+
+    @torch.no_grad()
+    def _grpo_one_chunk(h_3d, t_2d, old_2d, ref_2d, adv_2d, w_2d, c_idx, w_bf16, w_grad, dx_3d, pg_acc, kl_acc):
+        grpo_one_chunk_fwd_bwd(
+            h_3d, t_2d, old_2d, ref_2d, adv_2d, w_2d, c_idx, w_bf16, w_grad, dx_3d, pg_acc, kl_acc,
+            clip_eps=args.clip_eps,
+            clip_eps_high=args.clip_eps_high,
+            kl_beta=args.kl_beta,
+        )
+
+    compiled_grpo_chunk = torch.compile(_grpo_one_chunk, backend="tpu", dynamic=False)
 
     # Balanced non-Sudoku CSP curriculum (dense + sparse 9x9 grid_set_ops + futoshiki + kenken + graph_coloring!)
     step_plan = [
@@ -491,24 +524,30 @@ def main():
                 old_lp = OLD_LP_all[idx].to(device)
                 ref_lp = REF_LP_all[idx].to(device)
 
-                with torch.amp.autocast("tpu", dtype=torch.bfloat16):
-                    new_lp = compiled_policy_lp(xb, yb)
-
-                log_ratio = (new_lp - old_lp).clamp(-10.0, 10.0)
-                ratio = torch.exp(log_ratio)
-                surr1 = ratio * mb_a
-                surr2 = torch.clamp(ratio, 1.0 - args.clip_eps, 1.0 + args.clip_eps_high) * mb_a
-                pg_tok = -torch.minimum(surr1, surr2)
-                kl_diff = (ref_lp - new_lp).clamp(-3.0, 3.0)
-                kl_tok = torch.exp(kl_diff) - kl_diff - 1.0
-
                 traj_toks = mb_m.sum(dim=1)
                 traj_active = (traj_toks > 0.5).float()
                 denom = traj_toks.clamp(min=1.0)
-                pg_loss = (((pg_tok * mb_m).sum(dim=1) / denom) * traj_active).sum() / total_active_trajs
-                kl_loss = (((kl_tok * mb_m).sum(dim=1) / denom) * traj_active).sum() / total_active_trajs
-                loss = pg_loss + args.kl_beta * kl_loss
-                loss.backward()
+                tok_weight = (mb_m / denom.unsqueeze(1)) * traj_active.unsqueeze(1) / total_active_trajs
+
+                with torch.amp.autocast("tpu", dtype=torch.bfloat16):
+                    h = compiled_policy_hidden(xb)
+                with torch.no_grad():
+                    h_3d = h.detach().to(torch.bfloat16).reshape(lp_chunks, grpo_n_chunk, policy.cfg.d_model)
+                    t_2d = yb.clamp(min=0).reshape(lp_chunks, grpo_n_chunk)
+                    old_2d = old_lp.float().reshape(lp_chunks, grpo_n_chunk)
+                    ref_2d = ref_lp.float().reshape(lp_chunks, grpo_n_chunk)
+                    adv_2d = mb_a.expand_as(yb).float().reshape(lp_chunks, grpo_n_chunk)
+                    w_2d = tok_weight.float().reshape(lp_chunks, grpo_n_chunk)
+                    w_bf16 = policy.output_weight.detach().to(torch.bfloat16)
+                    dx_3d = torch.empty((lp_chunks, grpo_n_chunk, policy.cfg.d_model), device=device, dtype=h.dtype)
+                    pg_loss = torch.zeros((), device=device, dtype=torch.float32)
+                    kl_loss = torch.zeros((), device=device, dtype=torch.float32)
+                    for ci in grpo_c_idxs:
+                        compiled_grpo_chunk(
+                            h_3d, t_2d, old_2d, ref_2d, adv_2d, w_2d, ci,
+                            w_bf16, policy.output_weight.grad, dx_3d, pg_loss, kl_loss,
+                        )
+                h.backward(dx_3d.reshape_as(h))
                 total_pg += pg_loss.item()
                 total_kl += kl_loss.item()
 
@@ -592,10 +631,15 @@ def main():
         save_checkpoint(policy, os.path.join(args.out_dir, "final.pt"), extra={"step": last_step, "val_acc": final_acc})
         if final_acc >= best_val_acc:
             save_checkpoint(policy, os.path.join(args.out_dir, "best.pt"), extra={"step": last_step, "val_acc": final_acc})
-        if wb_run is not None:
-            wb_run.finish()
         print(f"=== Stage 4 GRPO Complete | best_val_csp_acc={max(best_val_acc, final_acc)*100:.1f}% ===", flush=True)
+    if world_size > 1:
+        dist.barrier()
     cleanup_distributed(world_size)
+    if is_main and wb_run is not None:
+        try:
+            wb_run.finish()
+        except Exception as e:
+            print(f"[W&B] Finish warning (non-fatal): {e}", flush=True)
 
 
 if __name__ == "__main__":

@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Parallel data preparation for MiniAgent-218M (Zero-Sudoku anti-contamination).
+"""Parallel data preparation for randomly-initialized Gemma 3 270M (Zero-Sudoku anti-contamination).
 
-Outputs everything under ~/data/sudoku_218m/:
-  - shards/{fineweb_edu,cosmopedia,finemath,code,synthetic_csp}/train_*.bin + val.bin
-  - sft/{train_x,train_y,val_x,val_y}.npy (packed 2048-token assistant-masked SFT)
+Outputs everything under ~/data/sudoku_gemma3_270m/:
+  - shards/{fineweb_edu,cosmopedia,finemath,code,synthetic_csp}/train_*.bin + val.bin (uint32 for 262,144 vocab)
+  - sft/{train_x,train_y,val_x,val_y}.npy (packed 2048-token assistant-masked SFT, int32)
 """
 import argparse
 import json
@@ -24,8 +24,8 @@ from csp_envs import (
 )
 from tokenizer_utils import MiniAgentTokenizer
 
-SHARD_SIZE = 100_000_000  # 100M tokens per shard (200 MB uint16)
-BASE_DIR = os.path.expanduser("~/data/sudoku_218m")
+SHARD_SIZE = 50_000_000  # 50M tokens per shard (200 MB uint32 for 262,144 Gemma 3 vocab)
+BASE_DIR = os.path.expanduser("~/data/sudoku_gemma3_270m")
 SHARDS_DIR = os.path.join(BASE_DIR, "shards")
 SFT_DIR = os.path.join(BASE_DIR, "sft")
 
@@ -33,7 +33,7 @@ SFT_DIR = os.path.join(BASE_DIR, "sft")
 def write_shard(path: str, arr: np.ndarray):
     tmp = path + ".tmp"
     with open(tmp, "wb") as f:
-        arr.astype(np.uint16).tofile(f)
+        arr.astype(np.uint32).tofile(f)
     os.replace(tmp, path)
 
 
@@ -61,10 +61,10 @@ def tokenize_stream(
 
     t0 = time.time()
     val_done = (val_tokens == 0)
-    val_buf = np.empty(val_tokens, dtype=np.uint16) if val_tokens > 0 else None
+    val_buf = np.empty(val_tokens, dtype=np.uint32) if val_tokens > 0 else None
     val_pos = 0
 
-    shard_buf = np.empty(SHARD_SIZE, dtype=np.uint16)
+    shard_buf = np.empty(SHARD_SIZE, dtype=np.uint32)
     shard_pos = 0
     shard_idx = 0
     train_written = 0
@@ -78,7 +78,7 @@ def tokenize_stream(
         encoded = tok.encode_batch(texts)
         docs_seen += len(texts)
         total_len = sum(len(x) + 1 for x in encoded)
-        flat = np.empty(total_len, dtype=np.uint16)
+        flat = np.empty(total_len, dtype=np.uint32)
         p = 0
         for seq in encoded:
             n = len(seq)
@@ -304,7 +304,7 @@ def _gen_synthetic_csp_shard(args):
     fams = list(weights.keys())
     probs = [weights[f] for f in fams]
 
-    buf = np.empty(target_tokens, dtype=np.uint16)
+    buf = np.empty(target_tokens, dtype=np.uint32)
     pos = 0
     docs = 0
     while pos < target_tokens:
@@ -343,7 +343,7 @@ def build_synthetic_csp_shards(n_train_shards: int = 12, val_tokens: int = 10_00
     t0 = time.time()
     jobs = [(-1, val_tokens, 900000)] + [(i, SHARD_SIZE, 100000) for i in range(n_train_shards)]
     workers = min(len(jobs), max(1, (os.cpu_count() or 16) // 2))
-    print(f"[synthetic_csp] Generating {n_train_shards}x100M train + {val_tokens/1e6:.0f}M val tokens across {workers} workers...", flush=True)
+    print(f"[synthetic_csp] Generating {n_train_shards}x{SHARD_SIZE//1_000_000}M train + {val_tokens/1e6:.0f}M val tokens across {workers} workers...", flush=True)
     with ProcessPoolExecutor(max_workers=workers) as ex:
         res = list(ex.map(_gen_synthetic_csp_shard, jobs))
     total_train = sum(pos for idx, pos, _ in res if idx >= 0)
@@ -402,21 +402,22 @@ def _gen_sft_chunk(args):
         ep_ids: List[int] = []
         ep_mask: List[bool] = []
         sys_added = False
+        nl_ids = tok.encode("\n")
         for m in msgs:
             role = m["role"]
             content = m["content"]
             if role == "system" and tools and not sys_added:
                 sys_added = True
                 content = tok.format_system_prompt(tools=tools, custom_system=content)
-            header_ids = tok.encode(f"<|im_start|>{role}\n")
+            header_ids = [im_start] + tok.encode(f"{role}\n")
             body_ids = tok.encode(content)
-            tail_ids = tok.encode("<|im_end|>\n")
+            tail_ids = [im_end] + nl_ids
             ep_ids.extend(header_ids)
             ep_mask.extend([False] * len(header_ids))
             ep_ids.extend(body_ids)
             ep_mask.extend([role == "assistant"] * len(body_ids))
             ep_ids.extend(tail_ids)
-            # Supervise <|im_end|> for assistant turns so model learns to stop cleanly!
+            # Supervise <end_of_turn> for assistant turns so model learns to stop cleanly!
             ep_mask.extend([role == "assistant"] * len(tail_ids))
 
         ep_ids.append(eot)
@@ -499,7 +500,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--only", type=str, default="all", choices=["all", "web", "csp", "sft"])
     parser.add_argument("--base_dir", type=str, default=BASE_DIR)
-    parser.add_argument("--n_csp_shards", type=int, default=20, help="Number of 100M-token synthetic CSP shards")
+    parser.add_argument("--n_csp_shards", type=int, default=32, help="Number of 50M-token synthetic CSP shards (32 = 1.6B tok)")
     parser.add_argument("--n_sft_episodes", type=int, default=120_000)
     args = parser.parse_args()
 
@@ -518,10 +519,10 @@ def main():
 
     if args.only in ("all", "web"):
         specs = [
-            ("fineweb_edu", 3_500_000_000, 20_000_000),
-            ("cosmopedia",  1_200_000_000, 10_000_000),
-            ("finemath",      900_000_000, 10_000_000),
-            ("code",          500_000_000,  5_000_000),
+            ("fineweb_edu", 2_500_000_000, 10_000_000),
+            ("cosmopedia",    900_000_000,  5_000_000),
+            ("finemath",      800_000_000,  5_000_000),
+            ("code",          300_000_000,  2_000_000),
         ]
         print(f"[web] Starting parallel tokenization for {[s[0] for s in specs]}...", flush=True)
         with ProcessPoolExecutor(max_workers=len(specs)) as ex:

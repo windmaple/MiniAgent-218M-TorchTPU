@@ -21,7 +21,7 @@ except ImportError:
     wandb = None
 
 from config import ModelConfig
-from model import MiniAgentGPT, load_checkpoint, save_checkpoint
+from model import MiniAgentGPT, ce_one_chunk_eval, ce_one_chunk_fwd_bwd, load_checkpoint, save_checkpoint
 from tpu_dist import (
     broadcast_model,
     cleanup_distributed,
@@ -33,7 +33,7 @@ from tpu_dist import (
 
 
 class DomainShardLoader:
-    """Memory-mapped uint16 token shard loader with domain-weighted sampling."""
+    """Memory-mapped uint32 token shard loader with domain-weighted sampling."""
 
     def __init__(
         self,
@@ -86,7 +86,7 @@ class DomainShardLoader:
 
     def _open_shard(self, dom: str):
         path = self.shards[dom][self.shard_idx[dom]]
-        self.mmaps[dom] = np.memmap(path, dtype=np.uint16, mode="r")
+        self.mmaps[dom] = np.memmap(path, dtype=np.uint32, mode="r")
         if self.pos[dom] + self.seq_len + 1 >= len(self.mmaps[dom]):
             self.pos[dom] = 0
 
@@ -313,7 +313,7 @@ def evaluate_validation(
         val_path = os.path.join(shards_root, dom, "val.bin")
         if not os.path.exists(val_path):
             continue
-        mm = np.memmap(val_path, dtype=np.uint16, mode="r")
+        mm = np.memmap(val_path, dtype=np.uint32, mode="r")
         max_batches = min(eval_batches, (len(mm) - 1) // (batch_size * seq_len))
         if max_batches <= 0:
             continue
@@ -350,7 +350,7 @@ def parse_weights(s: str) -> Dict[str, float]:
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--stage", type=str, required=True, choices=["stage1_base", "stage2_midtrain"])
-    parser.add_argument("--shards_root", type=str, default=os.path.expanduser("~/data/sudoku_218m/shards"))
+    parser.add_argument("--shards_root", type=str, default=os.path.expanduser("~/data/sudoku_gemma3_270m/shards"))
     parser.add_argument("--domain_weights", type=str, required=True)
     parser.add_argument("--out_dir", type=str, required=True)
     parser.add_argument("--log_file", type=str, required=True)
@@ -358,9 +358,9 @@ def main():
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--resume_warmup", type=int, default=100)
     parser.add_argument("--seq_len", type=int, default=1024)
-    parser.add_argument("--batch_size", type=int, default=24)
-    parser.add_argument("--ce_chunks", type=int, default=12)
-    parser.add_argument("--grad_accum", type=int, default=11)
+    parser.add_argument("--batch_size", type=int, default=8)
+    parser.add_argument("--ce_chunks", type=int, default=16)
+    parser.add_argument("--grad_accum", type=int, default=4)
     parser.add_argument("--max_steps", type=int, default=20500)
     parser.add_argument("--warmup_steps", type=int, default=400)
     parser.add_argument("--decay_steps", type=int, default=0)
@@ -373,18 +373,19 @@ def main():
     parser.add_argument("--log_every", type=int, default=50)
     parser.add_argument("--eval_every", type=int, default=1000)
     parser.add_argument("--save_every", type=int, default=2000)
+    parser.add_argument("--keep_step_ckpts", action="store_true", help="Also keep historical step_*.pt files")
     parser.add_argument("--max_hours", type=float, default=6.0)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--n_layers", type=int, default=0, help="Override ModelConfig.n_layers if > 0")
     parser.add_argument("--d_model", type=int, default=0, help="Override ModelConfig.d_model if > 0")
     parser.add_argument("--d_ff", type=int, default=0, help="Override ModelConfig.d_ff if > 0")
-    parser.add_argument("--grad_checkpoint_every", type=int, default=1)
-    parser.add_argument("--max_seq_len_cfg", type=int, default=3072)
-    parser.add_argument("--wandb_project", type=str, default="miniagent-218m-torchtpu")
-    parser.add_argument("--wandb_group", type=str, default="miniagent-218m-v1")
+    parser.add_argument("--grad_checkpoint_every", type=int, default=0)
+    parser.add_argument("--max_seq_len_cfg", type=int, default=2048)
+    parser.add_argument("--wandb_project", type=str, default="gemma3-270m-sudoku-scratch")
+    parser.add_argument("--wandb_group", type=str, default="gemma3-270m-v5e8")
     parser.add_argument("--wandb_run_id", type=str, default="")
     parser.add_argument("--wandb_resume", type=str, default="allow")
-    parser.add_argument("--wandb_dir", type=str, default=os.path.expanduser("~/data/sudoku_218m/wandb"))
+    parser.add_argument("--wandb_dir", type=str, default=os.path.expanduser("~/data/sudoku_gemma3_270m/wandb"))
     args = parser.parse_args()
 
     rank, world_size, local_rank, device = init_tpu_distributed()
@@ -427,7 +428,6 @@ def main():
             cfg_kw["n_layers"] = args.n_layers
         if args.d_model > 0:
             cfg_kw["d_model"] = args.d_model
-            cfg_kw["n_heads"] = args.d_model // 64
         if args.d_ff > 0:
             cfg_kw["d_ff"] = args.d_ff
         cfg = ModelConfig(**cfg_kw)
@@ -500,34 +500,83 @@ def main():
         world_size=world_size,
     )
 
-    compiled_train = torch.compile(model, backend="tpu", dynamic=False)
-    compiled_eval = torch.compile(lambda x, y: model(x, y), backend="tpu", dynamic=False)
+    compiled_hidden = torch.compile(model.forward_hidden, backend="tpu", dynamic=False)
+    inv_grad_accum = 1.0 / float(args.grad_accum)
+    ce_chunks = max(1, int(model.cfg.ce_chunks))
+    assert (args.batch_size * args.seq_len) % ce_chunks == 0, (
+        f"B*T ({args.batch_size * args.seq_len}) must be divisible by ce_chunks ({ce_chunks})"
+    )
+    n_chunk = (args.batch_size * args.seq_len) // ce_chunks
+    z_loss_w = float(model.cfg.z_loss_weight)
+
+    @torch.no_grad()
+    def _ce_one_chunk(h_3d, t_2d, m_2d, c_idx, w_bf16, w_grad, dx_3d, loss_acc, inv_n_scaled):
+        ce_one_chunk_fwd_bwd(
+            h_3d, t_2d, m_2d, c_idx, w_bf16, w_grad, dx_3d, loss_acc, inv_n_scaled, z_loss_weight=z_loss_w
+        )
+
+    compiled_ce_chunk = torch.compile(_ce_one_chunk, backend="tpu", dynamic=False)
+    compiled_eval_chunk = torch.compile(ce_one_chunk_eval, backend="tpu", dynamic=False)
+    c_idxs = [torch.tensor(i, device=device, dtype=torch.int32) for i in range(ce_chunks)]
+
+    @torch.no_grad()
+    def compiled_eval(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+        with torch.amp.autocast("tpu", dtype=torch.bfloat16):
+            h = compiled_hidden(x)
+        h_3d = h.to(torch.bfloat16).reshape(ce_chunks, n_chunk, model.cfg.d_model)
+        t_2d = y.reshape(ce_chunks, n_chunk)
+        m_2d = t_2d != -100
+        w_bf16 = model.output_weight.detach().to(torch.bfloat16)
+        ce_sum = torch.zeros((), device=device, dtype=torch.float32)
+        for ci in c_idxs:
+            compiled_eval_chunk(h_3d, t_2d, m_2d, ci, w_bf16, ce_sum)
+        return ce_sum / m_2d.sum().clamp(min=1).float()
+
+    # Exact FLOPs/token for Gemma 3 270M hybrid sliding/global attention + 262k LM head
+    n_slide_layers = sum(1 for i in range(model.cfg.n_layers) if model.cfg.is_sliding_layer(i))
+    n_full_layers = model.cfg.n_layers - n_slide_layers
+    attn_dim = model.cfg.n_heads * model.cfg.head_dim
+    slide_ctx = min(args.seq_len, model.cfg.sliding_window) if model.cfg.sliding_window > 0 else args.seq_len
+    flops_per_tok = 6 * n_params + 12 * attn_dim * (n_full_layers * args.seq_len + n_slide_layers * slide_ctx)
 
     t_start = time.time()
     t_interval = t_start
     interval_steps = 0
-    eval_domains = [d for d in ["fineweb_edu", "cosmopedia", "finemath", "code", "synthetic_general", "synthetic_csp"] if os.path.exists(os.path.join(args.shards_root, d, "val.bin"))]
+    eval_domains = [d for d in weights.keys() if os.path.exists(os.path.join(args.shards_root, d, "val.bin"))]
 
     step = start_step
+    next_batches = [loader.next_batch(args.batch_size) for _ in range(args.grad_accum)]
     for step in range(start_step, args.max_steps):
         model.train()
         optimizer.zero_grad()
         step_loss = torch.zeros((), device=device, dtype=torch.float32)
 
-        for _ in range(args.grad_accum):
-            x_cpu, y_cpu = loader.next_batch(args.batch_size)
+        for x_cpu, y_cpu in next_batches:
             x = x_cpu.to(device)
             y = y_cpu.to(device)
             with torch.amp.autocast("tpu", dtype=torch.bfloat16):
-                loss = compiled_train(x, y) / args.grad_accum
-            loss.backward()
-            step_loss = step_loss + loss.detach()
+                h = compiled_hidden(x)
+            with torch.no_grad():
+                h_3d = h.detach().to(torch.bfloat16).reshape(ce_chunks, n_chunk, model.cfg.d_model)
+                t_2d = y.reshape(ce_chunks, n_chunk)
+                m_2d = t_2d != -100
+                inv_n_scaled = inv_grad_accum / m_2d.sum().clamp(min=1).float()
+                w_bf16 = model.output_weight.detach().to(torch.bfloat16)
+                dx_3d = torch.empty((ce_chunks, n_chunk, model.cfg.d_model), device=device, dtype=h.dtype)
+                for ci in c_idxs:
+                    compiled_ce_chunk(
+                        h_3d, t_2d, m_2d, ci, w_bf16, model.output_weight.grad, dx_3d, step_loss, inv_n_scaled
+                    )
+            h.backward(dx_3d.reshape_as(h))
 
         lr_mult = get_lr_mult(
             step, args.max_steps, args.warmup_steps, args.decay_steps, args.min_lr_ratio,
             start_step=start_step, resume_warmup=args.resume_warmup if args.resume else 0,
         )
         grad_norm = optimizer.step(lr_mult)
+        # Overlap CPU memmap batch preparation with TPU execution before step-boundary sync
+        if step + 1 < args.max_steps:
+            next_batches = [loader.next_batch(args.batch_size) for _ in range(args.grad_accum)]
         # Step-boundary sync prevents async queue HBM buildup on 16 GiB v5e chips (~4x speedup)
         torch.accelerator.synchronize()
         tokens_seen += toks_per_step
@@ -545,7 +594,6 @@ def main():
                 dt = now - t_interval
                 tok_s = (interval_steps * toks_per_step) / max(1e-3, dt)
                 elapsed_h = (now - t_start) / 3600.0
-                flops_per_tok = 6 * n_params + 12 * model.cfg.n_layers * model.cfg.d_model * args.seq_len
                 mfu = (flops_per_tok * tok_s) / peak_bf16_flops * 100.0
                 rem_steps = args.max_steps - (step + 1)
                 eta_h = (rem_steps * toks_per_step / max(1.0, tok_s)) / 3600.0
@@ -613,7 +661,8 @@ def main():
                     "cursor_state": loader.state_dict(),
                 }
                 save_checkpoint(model, latest_ckpt, extra=extra)
-                save_checkpoint(model, os.path.join(args.out_dir, f"step_{step+1:06d}.pt"), extra=extra)
+                if args.keep_step_ckpts:
+                    save_checkpoint(model, os.path.join(args.out_dir, f"step_{step+1:06d}.pt"), extra=extra)
                 print(f"[{args.stage}] Saved checkpoint at step {step+1}", flush=True)
             if world_size > 1:
                 dist.barrier()
@@ -645,9 +694,6 @@ def main():
         print(f"[{args.stage} FINAL EVAL] step={final_step} | {val_metrics}", flush=True)
         with open(args.log_file, "a") as lf:
             lf.write(json.dumps(final_rec) + "\n")
-        if wb_run is not None:
-            wb_run.log({f"val/{k}": v for k, v in val_metrics.items()}, step=final_step)
-            wb_run.finish()
 
         extra = {
             "stage": args.stage,
@@ -660,7 +706,15 @@ def main():
         save_checkpoint(model, latest_ckpt, extra=extra)
         print(f"[{args.stage}] COMPLETE! Saved final.pt ({tokens_seen/1e9:.3f}B tokens, {(time.time()-t_start)/3600:.2f}h)", flush=True)
 
+    if world_size > 1:
+        dist.barrier()
     cleanup_distributed(world_size)
+    if is_main and wb_run is not None:
+        try:
+            wb_run.log({f"val/{k}": v for k, v in val_metrics.items()}, step=final_step)
+            wb_run.finish()
+        except Exception as e:
+            print(f"[W&B] Finish warning (non-fatal): {e}", flush=True)
 
 
 if __name__ == "__main__":
