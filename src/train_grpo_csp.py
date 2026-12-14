@@ -592,10 +592,15 @@ def main():
         save_checkpoint(policy, os.path.join(args.out_dir, "final.pt"), extra={"step": last_step, "val_acc": final_acc})
         if final_acc >= best_val_acc:
             save_checkpoint(policy, os.path.join(args.out_dir, "best.pt"), extra={"step": last_step, "val_acc": final_acc})
-        if wb_run is not None:
-            wb_run.finish()
         print(f"=== Stage 4 GRPO Complete | best_val_csp_acc={max(best_val_acc, final_acc)*100:.1f}% ===", flush=True)
+    if world_size > 1:
+        dist.barrier()
     cleanup_distributed(world_size)
+    if is_main and wb_run is not None:
+        try:
+            wb_run.finish()
+        except Exception as e:
+            print(f"[W&B] Finish warning (non-fatal): {e}", flush=True)
 
 
 if __name__ == "__main__":

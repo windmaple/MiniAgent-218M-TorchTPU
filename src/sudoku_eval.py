@@ -229,6 +229,7 @@ def eval_sudoku_suite(
             "format_ok": 0,
             "turns": 0,
             "turn_toks": [],
+            "truncated_turns": 0,
         }
         for e in envs
     ]
@@ -248,6 +249,9 @@ def eval_sudoku_suite(
             st = states[i]
             st["turns"] += 1
             st["turn_toks"].append(len(g_ids))
+            hit_eos = any(t in (tok.im_end_id, tok.eot_id) for t in g_ids)
+            if len(g_ids) >= max_new_tokens and not hit_eos:
+                st["truncated_turns"] += 1
             clean = [t for t in g_ids if t not in (tok.im_end_id, tok.eot_id)]
             txt = tok.decode(clean, skip_special_tokens=False).strip()
             st["messages"].append({"role": "assistant", "content": txt})
@@ -274,6 +278,7 @@ def eval_sudoku_suite(
             "valid_first_move": 1.0 if st["env"].valid_moves >= 1 else 0.0,
             "format_rate": st["format_ok"] / max(1, st["turns"]),
             "turn_toks": st["turn_toks"],
+            "truncated_turns": st["truncated_turns"],
         }
         for st in states
     ]
@@ -295,7 +300,10 @@ def eval_sudoku_suite(
         "valid_move_rate_pct": round(tot_v / max(1, tot_v + tot_inv) * 100.0, 2),
         "exact_first_move_pct": round(float(np.mean([r["exact_first_move"] for r in all_recs])) * 100.0, 2),
         "format_rate_pct": round(float(np.mean([r["format_rate"] for r in all_recs])) * 100.0, 2),
+        "truncated_episodes": int(sum(1 for r in all_recs if r["truncated_turns"] > 0)),
+        "truncated_turns": int(sum(r["truncated_turns"] for r in all_recs)),
         "med_toks_per_turn": int(np.median(toks_all)) if toks_all else 0,
+        "max_toks_per_turn": int(max(toks_all)) if toks_all else 0,
     }
 
 
@@ -304,8 +312,8 @@ def main():
     parser.add_argument("--ckpt", type=str, required=True)
     parser.add_argument("--label", type=str, required=True)
     parser.add_argument("--out_json", type=str, required=True)
-    parser.add_argument("--prefill_len", type=int, default=1664)
-    parser.add_argument("--max_new_tokens", type=int, default=256)
+    parser.add_argument("--prefill_len", type=int, default=1536)
+    parser.add_argument("--max_new_tokens", type=int, default=512)
     args = parser.parse_args()
 
     rank, world_size, local_rank, device = init_tpu_distributed()

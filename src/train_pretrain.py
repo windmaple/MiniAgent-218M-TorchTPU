@@ -373,6 +373,7 @@ def main():
     parser.add_argument("--log_every", type=int, default=50)
     parser.add_argument("--eval_every", type=int, default=1000)
     parser.add_argument("--save_every", type=int, default=2000)
+    parser.add_argument("--keep_step_ckpts", action="store_true", help="Also keep historical step_*.pt files")
     parser.add_argument("--max_hours", type=float, default=6.0)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--n_layers", type=int, default=0, help="Override ModelConfig.n_layers if > 0")
@@ -613,7 +614,8 @@ def main():
                     "cursor_state": loader.state_dict(),
                 }
                 save_checkpoint(model, latest_ckpt, extra=extra)
-                save_checkpoint(model, os.path.join(args.out_dir, f"step_{step+1:06d}.pt"), extra=extra)
+                if args.keep_step_ckpts:
+                    save_checkpoint(model, os.path.join(args.out_dir, f"step_{step+1:06d}.pt"), extra=extra)
                 print(f"[{args.stage}] Saved checkpoint at step {step+1}", flush=True)
             if world_size > 1:
                 dist.barrier()
@@ -645,9 +647,6 @@ def main():
         print(f"[{args.stage} FINAL EVAL] step={final_step} | {val_metrics}", flush=True)
         with open(args.log_file, "a") as lf:
             lf.write(json.dumps(final_rec) + "\n")
-        if wb_run is not None:
-            wb_run.log({f"val/{k}": v for k, v in val_metrics.items()}, step=final_step)
-            wb_run.finish()
 
         extra = {
             "stage": args.stage,
@@ -660,7 +659,15 @@ def main():
         save_checkpoint(model, latest_ckpt, extra=extra)
         print(f"[{args.stage}] COMPLETE! Saved final.pt ({tokens_seen/1e9:.3f}B tokens, {(time.time()-t_start)/3600:.2f}h)", flush=True)
 
+    if world_size > 1:
+        dist.barrier()
     cleanup_distributed(world_size)
+    if is_main and wb_run is not None:
+        try:
+            wb_run.log({f"val/{k}": v for k, v in val_metrics.items()}, step=final_step)
+            wb_run.finish()
+        except Exception as e:
+            print(f"[W&B] Finish warning (non-fatal): {e}", flush=True)
 
 
 if __name__ == "__main__":

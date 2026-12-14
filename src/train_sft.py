@@ -304,14 +304,19 @@ def main():
         print(f"[stage3_sft FINAL EVAL] val_loss={final_val:.4f} (best={best_val:.4f})", flush=True)
         with open(args.log_file, "a") as lf:
             lf.write(json.dumps({"stage": "stage3_sft", "event": "final_eval", "step": step + 1, "val_loss": round(final_val, 4)}) + "\n")
-        if wb_run is not None:
-            wb_run.log({"val/sft_loss": final_val}, step=step + 1)
-            wb_run.finish()
         save_checkpoint(model, os.path.join(args.out_dir, "final.pt"), extra={"step": step + 1, "val_loss": final_val})
         if final_val <= best_val or not os.path.exists(os.path.join(args.out_dir, "best.pt")):
             save_checkpoint(model, os.path.join(args.out_dir, "best.pt"), extra={"step": step + 1, "val_loss": final_val})
         print(f"[stage3_sft] COMPLETE in {(time.time()-t_start)/60.0:.1f} min!", flush=True)
+    if world_size > 1:
+        dist.barrier()
     cleanup_distributed(world_size)
+    if is_main and wb_run is not None:
+        try:
+            wb_run.log({"val/sft_loss": final_val}, step=step + 1)
+            wb_run.finish()
+        except Exception as e:
+            print(f"[W&B] Finish warning (non-fatal): {e}", flush=True)
 
 
 if __name__ == "__main__":
