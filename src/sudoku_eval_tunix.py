@@ -1,30 +1,28 @@
 #!/usr/bin/env python3
-"""Strictly Held-Out Final Sudoku Evaluation Suite (NEVER used during training!).
+"""Strictly Held-Out 264-Board Zero-Shot Sudoku Evaluation Suite (Tunix flax.nnx on 8x TPU v5e).
 
-Evaluates checkpoints across 4 held-out Sudoku benchmarks (zero-shot transfer):
-  1. sudoku_4x4_play:      60 full interactive 4x4 Sudoku games (2x2 boxes, 6..9 blanks)
-  2. sudoku_6x6_play:      60 full interactive 6x6 Sudoku games (2x3 boxes, 10..14 blanks)
-  3. sudoku_9x9_play_easy: 40 full interactive 9x9 Sudoku games (3x3 boxes, 10..15 blanks)
-  4. sudoku_9x9_deduce:   100 single-move 9x9 Medium Sudoku puzzles (30..45 blanks, naked singles)
-
-Supports 8-chip parallel evaluation via `python src/launch_tpu.py src/sudoku_eval.py ...`!
+Evaluates any MaxText Orbax checkpoint (Stages 1-2) or Tunix Orbax checkpoint (Stages 3-4)
+across the exact same 264 held-out Sudoku boards (NEVER seen during training):
+  1. sudoku_4x4_play:       64 full interactive 4x4 Sudoku games (2x2 boxes, 7 blanks, seed 10000)
+  2. sudoku_6x6_play:       64 full interactive 6x6 Sudoku games (2x3 boxes, 10 blanks, seed 20000)
+  3. sudoku_9x9_play_easy:  40 full interactive 9x9 Sudoku games (3x3 boxes, 10 blanks, seed 30000)
+  4. sudoku_9x9_deduce_med: 96 single-move 9x9 Medium Sudoku puzzles (36 blanks, seed 40000)
 """
 import argparse
 import json
 import os
 import random
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Tuple
 
+import jax
+import jax.numpy as jnp
+import jax.sharding as shd
 import numpy as np
-import torch
-import torch.distributed as dist
-import torch_tpu
 
-from generation import BatchedTPUGenerator
-from model import load_checkpoint
+from ckpt_bridge import load_tunix_ckpt
 from tokenizer_utils import MiniAgentTokenizer, parse_tool_calls
-from tpu_dist import cleanup_distributed, init_tpu_distributed
+from tunix_rollout import TunixBatchedRollout
 
 
 SUDOKU_TOOL_SCHEMA = [
@@ -55,7 +53,6 @@ def fmt_board(board: List[List[int]], box_r: int, box_c: int) -> str:
 
 
 def _generate_valid_sudoku(box_r: int, box_c: int, rng: random.Random) -> List[List[int]]:
-    """Generate a valid (box_r*box_c) x (box_r*box_c) Sudoku solution via group permutations."""
     n = box_r * box_c
 
     def pattern(r, c):
@@ -89,7 +86,6 @@ class HeldOutSudokuEnv:
         self.solution = _generate_valid_sudoku(box_r, box_c, self.rng)
         self.board = [row[:] for row in self.solution]
 
-        # Peel cells that remain uniquely forced by row+col+box elimination so puzzles are 100% logically solvable!
         cells = [(r, c) for r in range(self.n) for c in range(self.n)]
         self.rng.shuffle(cells)
         blanked = 0
@@ -102,7 +98,6 @@ class HeldOutSudokuEnv:
                 blanked += 1
             else:
                 self.board[r][c] = saved
-        # If we need more blanks (e.g. for 9x9 medium next-move), blank extra cells while keeping >=1 naked single
         if blanked < n_blanks:
             for r, c in cells:
                 if blanked >= n_blanks:
@@ -132,7 +127,6 @@ class HeldOutSudokuEnv:
         return [v for v in range(1, self.n + 1) if v not in used]
 
     def _box_groups_text(self) -> str:
-        """Describe the Sudoku boxes explicitly as Groups (consistent with general CSP rule descriptions)."""
         lines = []
         b_idx = 1
         for br in range(0, self.n, self.box_r):
@@ -206,7 +200,7 @@ class HeldOutSudokuEnv:
 
 
 def eval_sudoku_suite(
-    generator: BatchedTPUGenerator,
+    rollout: TunixBatchedRollout,
     tok: MiniAgentTokenizer,
     box_r: int,
     box_c: int,
@@ -215,11 +209,8 @@ def eval_sudoku_suite(
     base_seed: int,
     max_turns: int,
     max_new_tokens: int,
-    rank: int,
-    world_size: int,
-) -> Dict[str, float]:
-    local_indices = list(range(rank, n_puzzles, world_size))
-    envs = [HeldOutSudokuEnv(box_r, box_c, n_blanks=n_blanks, seed=base_seed + i) for i in local_indices]
+) -> Dict[str, Any]:
+    envs = [HeldOutSudokuEnv(box_r, box_c, n_blanks=n_blanks, seed=base_seed + i) for i in range(n_puzzles)]
     states = [
         {
             "env": e,
@@ -244,7 +235,7 @@ def eval_sudoku_suite(
             if len(msgs) > 14:
                 msgs = msgs[:2] + msgs[-12:]
             prompts.append(tok.encode(tok.format_chat(msgs, tools=SUDOKU_TOOL_SCHEMA, add_generation_prompt=True)))
-        gens = generator.generate_many(prompts, max_new_tokens=max_new_tokens, temperature=0.0)
+        gens = rollout.generate_many(prompts, max_new_tokens=max_new_tokens, temperature=0.0)
         for i, g_ids in zip(active, gens):
             st = states[i]
             st["turns"] += 1
@@ -268,28 +259,19 @@ def eval_sudoku_suite(
             elif st["env"].invalid_moves >= 4:
                 st["done"] = True
 
-    local_recs = [
+    all_recs = [
         {
             "solved": 1.0 if st["solved"] else 0.0,
             "cell_acc": st["env"].exact_moves / max(1, st["env"].n_blanks),
             "valid_moves": st["env"].valid_moves,
             "invalid_moves": st["env"].invalid_moves,
             "exact_first_move": 1.0 if st["env"].exact_moves >= 1 else 0.0,
-            "valid_first_move": 1.0 if st["env"].valid_moves >= 1 else 0.0,
             "format_rate": st["format_ok"] / max(1, st["turns"]),
             "turn_toks": st["turn_toks"],
             "truncated_turns": st["truncated_turns"],
         }
         for st in states
     ]
-
-    if world_size > 1:
-        gathered = [None] * world_size
-        dist.all_gather_object(gathered, local_recs)
-        all_recs = [r for g in gathered for r in g]
-    else:
-        all_recs = local_recs
-
     tot_v = sum(r["valid_moves"] for r in all_recs)
     tot_inv = sum(r["invalid_moves"] for r in all_recs)
     toks_all = [t for r in all_recs for t in r["turn_toks"]]
@@ -309,32 +291,32 @@ def eval_sudoku_suite(
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--ckpt", type=str, required=True)
+    parser.add_argument("--ckpt", type=str, required=True, help="MaxText or Tunix Orbax checkpoint directory")
     parser.add_argument("--label", type=str, required=True)
     parser.add_argument("--out_json", type=str, required=True)
     parser.add_argument("--prefill_len", type=int, default=1536)
     parser.add_argument("--max_new_tokens", type=int, default=512)
+    parser.add_argument("--batch_size", type=int, default=64)
     args = parser.parse_args()
 
-    rank, world_size, local_rank, device = init_tpu_distributed()
-    is_main = rank == 0
+    devices = jax.devices()
+    dp_mesh = shd.Mesh(np.array(devices), ("dp",))
     tok = MiniAgentTokenizer()
-    model, extra = load_checkpoint(args.ckpt, device, max_seq_len=max(2048, args.prefill_len + args.max_new_tokens))
-    model.eval()
 
-    generator = BatchedTPUGenerator(
-        model,
-        device=device,
-        batch_size=16,
+    model, meta = load_tunix_ckpt(args.ckpt, dp_mesh, param_dtype=jnp.bfloat16, remat=False, replicated=True)
+    rollout = TunixBatchedRollout(
+        dp_mesh=dp_mesh,
+        batch_size=args.batch_size,
         prefill_len=args.prefill_len,
         max_new_tokens=args.max_new_tokens,
         eos_ids=(tok.eot_id, tok.im_end_id),
         pad_id=tok.pad_id,
-        small_batch_size=8,
+        small_batch_size=min(32, args.batch_size),
     )
+    rollout.sync_weights_from(model)
 
     t0 = time.time()
-    results = {"label": args.label, "ckpt": args.ckpt}
+    results = {"label": args.label, "ckpt": args.ckpt, "ckpt_meta": meta}
     suites = [
         ("sudoku_4x4_play", 2, 2, 64, 7, 10000, 12),
         ("sudoku_6x6_play", 2, 3, 64, 10, 20000, 16),
@@ -342,19 +324,16 @@ def main():
         ("sudoku_9x9_deduce_med", 3, 3, 96, 36, 40000, 1),
     ]
     for name, br, bc, n_puz, n_blk, seed, mturns in suites:
-        res = eval_sudoku_suite(generator, tok, br, bc, n_puz, n_blk, seed, mturns, args.max_new_tokens, rank, world_size)
+        res = eval_sudoku_suite(rollout, tok, br, bc, n_puz, n_blk, seed, mturns, args.max_new_tokens)
         results[name] = res
-        if is_main:
-            print(f"[SUDOKU EVAL | {args.label}] {name}: {res}", flush=True)
+        print(f"[SUDOKU EVAL | {args.label}] {name}: {res}", flush=True)
 
     results["elapsed_sec"] = round(time.time() - t0, 1)
-    if is_main:
-        os.makedirs(os.path.dirname(args.out_json), exist_ok=True)
-        with open(args.out_json, "w") as f:
-            json.dump(results, f, indent=2)
-        print(f"[SUDOKU EVAL | {args.label}] Saved to {args.out_json}", flush=True)
-
-    cleanup_distributed(world_size)
+    out_json = os.path.abspath(os.path.expanduser(args.out_json))
+    os.makedirs(os.path.dirname(out_json), exist_ok=True)
+    with open(out_json, "w") as f:
+        json.dump(results, f, indent=2)
+    print(f"[SUDOKU EVAL | {args.label}] Saved to {out_json} ({results['elapsed_sec']}s)", flush=True)
 
 
 if __name__ == "__main__":
