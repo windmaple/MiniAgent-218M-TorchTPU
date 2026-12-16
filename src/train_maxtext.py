@@ -3,8 +3,8 @@
 
 Uses MaxText 0.2.7 (`pyconfig`, `model_creation_utils.create_nnx_abstract_model`,
 `maxtext.optimizers.get_optimizer` + MaxText WSD cosine LR schedule, Orbax checkpointing)
-combined with our `shard_map` + `custom_vjp` fused chunked CE kernel (`~285k-289k tok/s`,
-`~32%` MFU on 8x TPU v5e with `262,144` tok/step and zero `one_hot(262144)` materialization).
+with Google's built-in `tokamax.linear_softmax_cross_entropy_loss` (`mosaic_tpu` Pallas kernel)
+for memory-efficient, zero-overhead 262k-vocab cross-entropy on 8x TPU v5e.
 
 Strictly uses 0% synthetic CSP data in both Stage 1 base pretraining and Stage 2 midtraining
 on the exact `"sudoku"`-filtered uint32 shards (`fineweb_edu`, `cosmopedia`, `finemath`, `code`).
@@ -24,6 +24,7 @@ import jax.numpy as jnp
 import numpy as np
 import optax
 import orbax.checkpoint as ocp
+import tokamax
 from flax import nnx
 from flax.core.spmd import logical_axis_rules
 from jax.sharding import NamedSharding, PartitionSpec as P
@@ -34,7 +35,6 @@ try:
 except ImportError:
     wandb = None
 
-from fused_ce import make_sharded_fused_ce
 from gemma3_maxtext_cfg import (
     GEMMA3_270M_NON_EMB_PARAMS,
     GEMMA3_270M_TOTAL_PARAMS,
@@ -180,7 +180,6 @@ def main():
     parser.add_argument("--init_from", type=str, default="", help="MaxText Orbax checkpoint dir for Stage 2 init")
     parser.add_argument("--seq_len", type=int, default=1024)
     parser.add_argument("--per_device_batch_size", type=int, default=32)
-    parser.add_argument("--ce_chunks", type=int, default=8)
     parser.add_argument("--remat_policy", type=str, default="full")
     parser.add_argument("--attention", type=str, default="flash")
     parser.add_argument("--learning_rate", type=float, default=1.0e-3)
@@ -264,8 +263,26 @@ def main():
 
     gdef, state = nnx.split((model, optimizer))
     dshd = NamedSharding(mt_mesh, P("data", None))
-    sharded_ce_train = make_sharded_fused_ce(mt_mesh, data_axis="data", num_chunks=args.ce_chunks, z_loss_w=args.z_loss_multiplier)
-    sharded_ce_eval = make_sharded_fused_ce(mt_mesh, data_axis="data", num_chunks=args.ce_chunks, z_loss_w=0.0)
+
+    def _local_ce(hl, wl, yl):
+        return jax.lax.pmean(
+            tokamax.linear_softmax_cross_entropy_loss(
+                hl.reshape(-1, hl.shape[-1]),
+                yl.reshape(-1),
+                wl.T,
+                reduction="mean",
+                implementation="mosaic_tpu",
+            ),
+            "data",
+        )
+
+    sharded_ce = jax.shard_map(
+        _local_ce,
+        mesh=mt_mesh,
+        in_specs=(P("data", None, None), P(None, None), P("data", None)),
+        out_specs=P(),
+        check_vma=False,
+    )
     pos_dev = jax.device_put(np.broadcast_to(np.arange(args.seq_len, dtype=np.int32), (global_batch, args.seq_len)).copy(), dshd)
     seg_dev = jax.device_put(np.ones((global_batch, args.seq_len), dtype=np.int32), dshd)
     inv_sqrt_d = jnp.float32(1.0 / math.sqrt(640.0))
@@ -284,7 +301,7 @@ def main():
             )
             h = (mdl.decoder.decoder_norm(h) * inv_sqrt_d).astype(jnp.bfloat16)
             w = mdl.token_embedder.embedding[...].astype(jnp.bfloat16)
-            return sharded_ce_train(h, w, y)
+            return sharded_ce(h, w, y)
 
         loss, grads = nnx.value_and_grad(loss_fn)(m)
         gn = optax.global_norm(grads)
@@ -303,7 +320,7 @@ def main():
         )
         h = (m.decoder.decoder_norm(h) * inv_sqrt_d).astype(jnp.bfloat16)
         w = m.token_embedder.embedding[...].astype(jnp.bfloat16)
-        return sharded_ce_eval(h, w, y)
+        return sharded_ce(h, w, y)
 
     weights = parse_weights(args.domain_weights)
     assert "synthetic_csp" not in weights, "Strict 0% CSP rule violated!"
@@ -336,7 +353,7 @@ def main():
     print(
         f"=== MaxText {args.stage} | chips={n_devices} (peak={peak_bf16_flops/1e12:.0f} TF) | "
         f"params={GEMMA3_270M_TOTAL_PARAMS/1e6:.2f}M (non_emb={GEMMA3_270M_NON_EMB_PARAMS/1e6:.2f}M) | "
-        f"B_dev={args.per_device_batch_size} T={args.seq_len} C={args.ce_chunks} ({toks_per_step:,} tok/step) | "
+        f"B_dev={args.per_device_batch_size} T={args.seq_len} ({toks_per_step:,} tok/step) | "
         f"opt=adamw lr={args.learning_rate} sched={args.lr_schedule_type} decay={args.wsd_decay_steps_fraction} | "
         f"steps=0->{args.steps} | max_hours={args.max_hours} ===",
         flush=True,

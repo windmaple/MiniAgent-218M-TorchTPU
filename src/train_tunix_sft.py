@@ -5,7 +5,7 @@ Uses Tunix `PeftTrainer` (`tunix.sft.peft_trainer.PeftTrainer`, `TrainingConfig`
 full-parameter fine-tuning of `tunix.models.gemma3.model.Gemma3(ModelConfig.gemma3_270m())`
 initialized from the Stage 2 MaxText Orbax checkpoint via `ckpt_bridge.py`.
 
-Uses our `shard_map` + `custom_vjp` fused chunked CE + z-loss (5e-5) kernel (`fused_ce.py`)
+Uses Google's built-in `tokamax.linear_softmax_cross_entropy_loss` (`mosaic_tpu` Pallas kernel)
 with exact assistant-only loss masking (`y != -100`) on 8-way data-parallel TPU v5e.
 """
 import argparse
@@ -19,7 +19,9 @@ import jax.numpy as jnp
 import jax.sharding as shd
 import numpy as np
 import optax
+import tokamax
 from flax import nnx
+from jax.sharding import PartitionSpec as P
 from tunix.sft import peft_trainer
 from tunix.sft import utils as tunix_sft_utils
 
@@ -29,12 +31,33 @@ except ImportError:
     wandb = None
 
 from ckpt_bridge import forward_hidden_tunix, load_tunix_ckpt, save_tunix_ckpt
-from fused_ce import make_sharded_fused_ce
 from gemma3_maxtext_cfg import query_tpu_telemetry
 
 
-def make_chunked_sft_loss_fn(sharded_ce_fn):
-    """Build a Tunix `PeftTrainer`-compatible fused chunked CE loss with assistant-only masking."""
+def make_sft_loss_fn(mesh: shd.Mesh, data_axis: str = "dp"):
+    """Build a Tunix `PeftTrainer`-compatible masked CE loss via tokamax Mosaic TPU kernel."""
+
+    def _local_masked_ce(hl, wl, yl):
+        valid = (yl != -100).astype(jnp.float32).reshape(-1)
+        safe_y = jnp.where(yl != -100, yl, 0).reshape(-1)
+        per_tok = tokamax.linear_softmax_cross_entropy_loss(
+            hl.reshape(-1, hl.shape[-1]),
+            safe_y,
+            wl.T,
+            reduction="none",
+            implementation="mosaic_tpu",
+        )
+        loss_sum = jax.lax.psum(jnp.sum(per_tok * valid), data_axis)
+        cnt_sum = jax.lax.psum(jnp.sum(valid), data_axis)
+        return loss_sum / jnp.maximum(cnt_sum, 1.0)
+
+    sharded_ce = jax.shard_map(
+        _local_masked_ce,
+        mesh=mesh,
+        in_specs=(P(data_axis, None, None), P(None, None), P(data_axis, None)),
+        out_specs=P(),
+        check_vma=False,
+    )
 
     def loss_fn(
         model,
@@ -45,7 +68,7 @@ def make_chunked_sft_loss_fn(sharded_ce_fn):
     ) -> jax.Array:
         hidden = forward_hidden_tunix(model, input_tokens, positions, attention_mask, compute_dtype=jnp.bfloat16)
         w_emb = model.embedder.input_embedding[...].astype(jnp.bfloat16)
-        return sharded_ce_fn(hidden, w_emb, target_tokens)
+        return sharded_ce(hidden, w_emb, target_tokens)
 
     return loss_fn
 
@@ -101,7 +124,6 @@ def main():
     parser.add_argument("--log_file", type=str, default=os.path.expanduser("~/data/sudoku_gemma3_270m_maxtext_tunix/logs/stage3_sft.jsonl"))
     parser.add_argument("--per_device_batch_size", type=int, default=8)
     parser.add_argument("--grad_accum", type=int, default=1)
-    parser.add_argument("--ce_chunks", type=int, default=16)
     parser.add_argument("--epochs", type=float, default=7.0)
     parser.add_argument("--max_steps", type=int, default=0)
     parser.add_argument("--lr", type=float, default=2.5e-4)
@@ -143,7 +165,7 @@ def main():
 
     print(
         f"=== Tunix Stage 3 SFT (PeftTrainer) | chips={n_devices} | init={args.init_from} | "
-        f"n_seqs={n_seqs:,} (len={seq_len}) | B_dev={args.per_device_batch_size} GA={args.grad_accum} C={args.ce_chunks} "
+        f"n_seqs={n_seqs:,} (len={seq_len}) | B_dev={args.per_device_batch_size} GA={args.grad_accum} "
         f"({toks_per_step:,} tok/step) | steps={max_steps} (~{args.epochs:.1f} epochs) | lr={args.lr} ===",
         flush=True,
     )
@@ -164,10 +186,8 @@ def main():
         optax.adamw(learning_rate=lr_schedule, b1=0.9, b2=0.95, eps=1e-8, weight_decay=args.weight_decay, mask=decay_mask),
     )
 
-    sharded_ce_train = make_sharded_fused_ce(mesh, data_axis="dp", num_chunks=args.ce_chunks, z_loss_w=5e-5)
-    sharded_ce_eval = make_sharded_fused_ce(mesh, data_axis="dp", num_chunks=args.ce_chunks, z_loss_w=0.0)
-    sft_loss_fn = make_chunked_sft_loss_fn(sharded_ce_train)
-    eval_loss_fn = make_chunked_sft_loss_fn(sharded_ce_eval)
+    sft_loss_fn = make_sft_loss_fn(mesh, data_axis="dp")
+    eval_loss_fn = sft_loss_fn
     gen_input_fn = make_sft_gen_model_input_fn()
 
     train_cfg = peft_trainer.TrainingConfig(
