@@ -2,9 +2,9 @@
 """Stages 1 & 2: Native MaxText (flax.nnx) Pre-training & Mid-training for Gemma 3 270M.
 
 Uses MaxText 0.2.7 (`pyconfig`, `model_creation_utils.create_nnx_abstract_model`,
-`maxtext.optimizers.get_optimizer` + MaxText WSD cosine LR schedule, Orbax checkpointing)
-with Google's built-in `tokamax.linear_softmax_cross_entropy_loss` (`mosaic_tpu` Pallas kernel)
-for memory-efficient, zero-overhead 262k-vocab cross-entropy on 8x TPU v5e.
+`maxtext.optimizers.get_optimizer` + MaxText WSD cosine LR schedule, built-in HF safetensors export)
+with plain `@jax.checkpoint` + `jax.lax.scan` + `optax.softmax_cross_entropy_with_integer_labels`
+for simple, memory-efficient 262k-vocab cross-entropy on 8x TPU v5e.
 
 Strictly uses 0% synthetic CSP data in both Stage 1 base pretraining and Stage 2 midtraining
 on the exact `"sudoku"`-filtered uint32 shards (`fineweb_edu`, `cosmopedia`, `finemath`, `code`).
@@ -24,7 +24,6 @@ import jax.numpy as jnp
 import numpy as np
 import optax
 import orbax.checkpoint as ocp
-import tokamax
 from flax import nnx
 from flax.core.spmd import logical_axis_rules
 from jax.sharding import NamedSharding, PartitionSpec as P
@@ -326,25 +325,20 @@ def main():
     gdef, state = nnx.split((model, optimizer))
     dshd = NamedSharding(mt_mesh, P("data", None))
 
-    def _local_ce(hl, wl, yl):
-        return jax.lax.pmean(
-            tokamax.linear_softmax_cross_entropy_loss(
-                hl.reshape(-1, hl.shape[-1]),
-                yl.reshape(-1),
-                wl.T,
-                reduction="mean",
-                implementation="mosaic_tpu",
-            ),
-            "data",
-        )
+    def chunked_ce(h, w, y, chunks: int = 8):
+        B, T, D = h.shape
+        hc = h.reshape(B, chunks, T // chunks, D).transpose(1, 0, 2, 3)
+        yc = y.reshape(B, chunks, T // chunks).transpose(1, 0, 2)
 
-    sharded_ce = jax.shard_map(
-        _local_ce,
-        mesh=mt_mesh,
-        in_specs=(P("data", None, None), P(None, None), P("data", None)),
-        out_specs=P(),
-        check_vma=False,
-    )
+        @jax.checkpoint
+        def _step(acc, inp):
+            hi, yi = inp
+            logits = jnp.einsum("btd,vd->btv", hi, w, preferred_element_type=jnp.float32)
+            return acc + jnp.mean(optax.softmax_cross_entropy_with_integer_labels(logits, yi)), None
+
+        tot, _ = jax.lax.scan(_step, jnp.float32(0.0), (hc, yc))
+        return tot / chunks
+
     pos_dev = jax.device_put(np.broadcast_to(np.arange(args.seq_len, dtype=np.int32), (global_batch, args.seq_len)).copy(), dshd)
     seg_dev = jax.device_put(np.ones((global_batch, args.seq_len), dtype=np.int32), dshd)
     inv_sqrt_d = jnp.float32(1.0 / math.sqrt(640.0))
@@ -363,7 +357,7 @@ def main():
             )
             h = (mdl.decoder.decoder_norm(h) * inv_sqrt_d).astype(jnp.bfloat16)
             w = mdl.token_embedder.embedding[...].astype(jnp.bfloat16)
-            return sharded_ce(h, w, y)
+            return chunked_ce(h, w, y)
 
         loss, grads = nnx.value_and_grad(loss_fn)(m)
         gn = optax.global_norm(grads)
@@ -382,7 +376,7 @@ def main():
         )
         h = (m.decoder.decoder_norm(h) * inv_sqrt_d).astype(jnp.bfloat16)
         w = m.token_embedder.embedding[...].astype(jnp.bfloat16)
-        return sharded_ce(h, w, y)
+        return chunked_ce(h, w, y)
 
     weights = parse_weights(args.domain_weights)
     assert "synthetic_csp" not in weights, "Strict 0% CSP rule violated!"

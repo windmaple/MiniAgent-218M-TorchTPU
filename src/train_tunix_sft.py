@@ -6,7 +6,7 @@ full-parameter fine-tuning of `tunix.models.gemma3.model.Gemma3(ModelConfig.gemm
 loaded directly from the Stage 2 HF `model.safetensors` export via Tunix's built-in
 `params_safetensors.create_model_from_safe_tensors`.
 
-Uses Google's built-in `tokamax.linear_softmax_cross_entropy_loss` (`mosaic_tpu` Pallas kernel)
+Uses plain `@jax.checkpoint` + `jax.lax.scan` + `optax.softmax_cross_entropy_with_integer_labels`
 with exact assistant-only loss masking (`y != -100`) on 8-way data-parallel TPU v5e.
 """
 import argparse
@@ -20,9 +20,7 @@ import jax.numpy as jnp
 import jax.sharding as shd
 import numpy as np
 import optax
-import tokamax
 from flax import nnx
-from jax.sharding import PartitionSpec as P
 from tunix.sft import peft_trainer
 from tunix.sft import utils as tunix_sft_utils
 
@@ -35,30 +33,8 @@ from gemma3_maxtext_cfg import query_tpu_telemetry
 from tunix_rollout import forward_hidden_tunix, load_tunix_model, make_tunix_mesh, save_tunix_ckpt
 
 
-def make_sft_loss_fn(mesh: shd.Mesh, data_axis: str = "dp"):
-    """Build a Tunix `PeftTrainer`-compatible masked CE loss via tokamax Mosaic TPU kernel."""
-
-    def _local_masked_ce(hl, wl, yl):
-        valid = (yl != -100).astype(jnp.float32).reshape(-1)
-        safe_y = jnp.where(yl != -100, yl, 0).reshape(-1)
-        per_tok = tokamax.linear_softmax_cross_entropy_loss(
-            hl.reshape(-1, hl.shape[-1]),
-            safe_y,
-            wl.T,
-            reduction="none",
-            implementation="mosaic_tpu",
-        )
-        loss_sum = jax.lax.psum(jnp.sum(per_tok * valid), data_axis)
-        cnt_sum = jax.lax.psum(jnp.sum(valid), data_axis)
-        return loss_sum / jnp.maximum(cnt_sum, 1.0)
-
-    sharded_ce = jax.shard_map(
-        _local_masked_ce,
-        mesh=mesh,
-        in_specs=(P(data_axis, None, None), P(None, None), P(data_axis, None)),
-        out_specs=P(),
-        check_vma=False,
-    )
+def make_sft_loss_fn(chunks: int = 16):
+    """Build a Tunix `PeftTrainer`-compatible masked CE loss using plain JAX/Optax."""
 
     def loss_fn(
         model,
@@ -67,9 +43,24 @@ def make_sft_loss_fn(mesh: shd.Mesh, data_axis: str = "dp"):
         positions: jax.Array,
         attention_mask: jax.Array,
     ) -> jax.Array:
-        hidden = forward_hidden_tunix(model, input_tokens, positions, attention_mask, compute_dtype=jnp.bfloat16)
-        w_emb = model.embedder.input_embedding[...].astype(jnp.bfloat16)
-        return sharded_ce(hidden, w_emb, target_tokens)
+        h = forward_hidden_tunix(model, input_tokens, positions, attention_mask, compute_dtype=jnp.bfloat16)
+        w = model.embedder.input_embedding[...].astype(jnp.bfloat16)
+        B, T, D = h.shape
+        hc = h.reshape(B, chunks, T // chunks, D).transpose(1, 0, 2, 3)
+        yc = target_tokens.reshape(B, chunks, T // chunks).transpose(1, 0, 2)
+
+        @jax.checkpoint
+        def _step(carry, inp):
+            loss_acc, cnt_acc = carry
+            hi, yi = inp
+            valid = (yi != -100).astype(jnp.float32)
+            safe_y = jnp.where(yi != -100, yi, 0)
+            logits = jnp.einsum("btd,vd->btv", hi, w, preferred_element_type=jnp.float32)
+            ce = optax.softmax_cross_entropy_with_integer_labels(logits, safe_y) * valid
+            return (loss_acc + jnp.sum(ce), cnt_acc + jnp.sum(valid)), None
+
+        (tot_loss, tot_cnt), _ = jax.lax.scan(_step, (jnp.float32(0.0), jnp.float32(0.0)), (hc, yc))
+        return tot_loss / jnp.maximum(tot_cnt, 1.0)
 
     return loss_fn
 
@@ -186,7 +177,7 @@ def main():
         optax.adamw(learning_rate=lr_schedule, b1=0.9, b2=0.95, eps=1e-8, weight_decay=args.weight_decay, mask=decay_mask),
     )
 
-    sft_loss_fn = make_sft_loss_fn(mesh, data_axis="dp")
+    sft_loss_fn = make_sft_loss_fn(chunks=16)
     eval_loss_fn = sft_loss_fn
     gen_input_fn = make_sft_gen_model_input_fn()
 
