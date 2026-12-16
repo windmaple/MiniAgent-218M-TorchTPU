@@ -325,7 +325,9 @@ def main():
     gdef, state = nnx.split((model, optimizer))
     dshd = NamedSharding(mt_mesh, P("data", None))
 
-    def chunked_ce(h, w, y, chunks: int = 8):
+    ce_chunks = max(8, args.seq_len // 128)
+
+    def chunked_ce(h, w, y, chunks: int = ce_chunks):
         B, T, D = h.shape
         hc = h.reshape(B, chunks, T // chunks, D).transpose(1, 0, 2, 3)
         yc = y.reshape(B, chunks, T // chunks).transpose(1, 0, 2)
