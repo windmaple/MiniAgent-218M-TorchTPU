@@ -28,7 +28,15 @@ import tokamax
 from flax import nnx
 from flax.core.spmd import logical_axis_rules
 from jax.sharding import NamedSharding, PartitionSpec as P
+from maxtext.checkpoint_conversion.utils.hf_model_configs import HF_MODEL_CONFIGS
+from maxtext.checkpoint_conversion.utils.hf_shape import GEMMA3_HF_WEIGHTS_TO_SHAPE
+from maxtext.checkpoint_conversion.utils.param_mapping import (
+    GEMMA3_MAXTEXT_TO_HF_PARAM_HOOK_FN,
+    GEMMA3_MAXTEXT_TO_HF_PARAM_MAPPING,
+)
+from maxtext.checkpoint_conversion.utils.utils import process_maxtext_param
 from maxtext.utils import max_utils, maxtext_utils, model_creation_utils, train_utils
+from safetensors.flax import save_file as save_safetensors
 
 try:
     import wandb
@@ -140,6 +148,60 @@ def save_maxtext_orbax_params(model_state: nnx.State, ckpt_dir: str, meta: Optio
     if os.path.exists(ckpt_dir):
         shutil.rmtree(ckpt_dir)
     os.replace(tmp_dir, ckpt_dir)
+
+
+def export_maxtext_to_hf_safetensors(model_state: nnx.State, config, out_dir: str) -> str:
+    """Export MaxText NNX Gemma 3 270M weights to standard HF `model.safetensors` + `config.json`."""
+    hf_cfg = HF_MODEL_CONFIGS["gemma3-4b"].to_dict()
+    hf_cfg["text_config"].update({
+        "hidden_size": 640,
+        "intermediate_size": 2048,
+        "num_hidden_layers": 18,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 1,
+        "head_dim": 256,
+        "vocab_size": 262144,
+        "sliding_window": 512,
+        "rope_local_base_freq": 10000.0,
+        "rope_theta": 1000000.0,
+        "query_pre_attn_scalar": 256,
+        "rms_norm_eps": 1e-6,
+    })
+    hf_cfg["vision_config"]["num_hidden_layers"] = 0
+
+    pmap = GEMMA3_MAXTEXT_TO_HF_PARAM_MAPPING(hf_cfg, config, scan_layers=True)
+    hooks = GEMMA3_MAXTEXT_TO_HF_PARAM_HOOK_FN(hf_cfg, config, scan_layers=True, saving_to_hf=True)
+    shapes = GEMMA3_HF_WEIGHTS_TO_SHAPE(hf_cfg)
+
+    def _flatten(d, prefix="params"):
+        out = {}
+        for k, v in d.items():
+            nk = f"{prefix}-{k}"
+            if isinstance(v, dict):
+                if set(v.keys()) == {"value"}:
+                    out[nk] = jax.device_get(v["value"])
+                else:
+                    out.update(_flatten(v, nk))
+            else:
+                out[nk] = jax.device_get(v)
+        return out
+
+    hf_tensors = {}
+    for k, w in _flatten(nnx.to_pure_dict(model_state)).items():
+        for hf_k, hf_w in process_maxtext_param(k, w, pmap, hooks, shapes, config):
+            # Text-only Gemma3ForCausalLM key format (matches google/gemma-3-270m & Tunix)
+            hf_tensors[hf_k.replace("model.language_model.", "model.")] = jnp.asarray(hf_w, dtype=jnp.bfloat16)
+
+    os.makedirs(out_dir, exist_ok=True)
+    st_path = os.path.join(out_dir, "model.safetensors")
+    save_safetensors(hf_tensors, st_path)
+    text_cfg = dict(hf_cfg["text_config"])
+    text_cfg["architectures"] = ["Gemma3ForCausalLM"]
+    text_cfg["model_type"] = "gemma3_text"
+    with open(os.path.join(out_dir, "config.json"), "w") as f:
+        json.dump(text_cfg, f, indent=2)
+    print(f"[train_maxtext] Exported {len(hf_tensors)} HF tensors -> {st_path}", flush=True)
+    return st_path
 
 
 def load_maxtext_orbax_params(model: nnx.Module, ckpt_dir: str, mesh: jax.sharding.Mesh) -> dict:
@@ -500,8 +562,9 @@ def main():
 
     m_final, _ = nnx.merge(gdef, state)
     final_ckpt = os.path.join(out_dir, "final")
+    final_params = nnx.state(m_final, nnx.Param)
     save_maxtext_orbax_params(
-        nnx.state(m_final, nnx.Param),
+        final_params,
         final_ckpt,
         meta={
             "stage": args.stage,
@@ -512,6 +575,7 @@ def main():
             "val_metrics": val_metrics,
         },
     )
+    export_maxtext_to_hf_safetensors(final_params, config, final_ckpt)
     # Remove intermediate latest/ to save disk space once final/ is safely saved
     latest_dir = os.path.join(out_dir, "latest")
     if os.path.exists(latest_dir):

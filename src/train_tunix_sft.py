@@ -3,7 +3,8 @@
 
 Uses Tunix `PeftTrainer` (`tunix.sft.peft_trainer.PeftTrainer`, `TrainingConfig`) for
 full-parameter fine-tuning of `tunix.models.gemma3.model.Gemma3(ModelConfig.gemma3_270m())`
-initialized from the Stage 2 MaxText Orbax checkpoint via `ckpt_bridge.py`.
+loaded directly from the Stage 2 HF `model.safetensors` export via Tunix's built-in
+`params_safetensors.create_model_from_safe_tensors`.
 
 Uses Google's built-in `tokamax.linear_softmax_cross_entropy_loss` (`mosaic_tpu` Pallas kernel)
 with exact assistant-only loss masking (`y != -100`) on 8-way data-parallel TPU v5e.
@@ -30,8 +31,8 @@ try:
 except ImportError:
     wandb = None
 
-from ckpt_bridge import forward_hidden_tunix, load_tunix_ckpt, save_tunix_ckpt
 from gemma3_maxtext_cfg import query_tpu_telemetry
+from tunix_rollout import forward_hidden_tunix, load_tunix_model, make_tunix_mesh, save_tunix_ckpt
 
 
 def make_sft_loss_fn(mesh: shd.Mesh, data_axis: str = "dp"):
@@ -145,9 +146,8 @@ def main():
     os.makedirs(out_dir, exist_ok=True)
     os.makedirs(os.path.dirname(log_file), exist_ok=True)
 
-    devices = jax.devices()
-    n_devices = len(devices)
-    mesh = shd.Mesh(np.array(devices), ("dp",))
+    n_devices = len(jax.devices())
+    mesh = make_tunix_mesh()
     batch_sharding = shd.NamedSharding(mesh, shd.PartitionSpec("dp", None))
 
     train_x = np.load(os.path.join(os.path.expanduser(args.sft_dir), "train_x.npy"), mmap_mode="r")
@@ -170,8 +170,8 @@ def main():
         flush=True,
     )
 
-    # Load Stage 2 MaxText weights into Tunix flax.nnx Gemma3 (replicated FP32 master params, 8-way DP!)
-    model, _ = load_tunix_ckpt(args.init_from, mesh, param_dtype=jnp.float32, remat=args.remat, replicated=True)
+    # Load Stage 2 HF safetensors (or Tunix Orbax) into Tunix flax.nnx Gemma3 (replicated FP32 master params)
+    model, _ = load_tunix_model(args.init_from, mesh, param_dtype=jnp.float32, remat=args.remat)
 
     lr_schedule = optax.warmup_cosine_decay_schedule(
         init_value=args.lr / max(1, warmup_steps),

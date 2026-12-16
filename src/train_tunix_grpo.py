@@ -33,10 +33,15 @@ try:
 except ImportError:
     wandb = None
 
-from ckpt_bridge import forward_hidden_tunix, load_tunix_ckpt, save_tunix_ckpt
 from csp_envs import fmt_tool_resp, make_csp_env
 from tokenizer_utils import MiniAgentTokenizer, parse_tool_calls
-from tunix_rollout import TunixBatchedRollout
+from tunix_rollout import (
+    TunixBatchedRollout,
+    forward_hidden_tunix,
+    load_tunix_model,
+    make_tunix_mesh,
+    save_tunix_ckpt,
+)
 
 
 def run_csp_rollouts(
@@ -379,9 +384,8 @@ def main():
     os.makedirs(out_dir, exist_ok=True)
     os.makedirs(os.path.dirname(log_file), exist_ok=True)
 
-    devices = jax.devices()
-    n_devices = len(devices)
-    dp_mesh = shd.Mesh(np.array(devices), ("dp",))
+    n_devices = len(jax.devices())
+    dp_mesh = make_tunix_mesh()
     dp_batch_2d = shd.NamedSharding(dp_mesh, P("dp", None))
     dp_batch_1d = shd.NamedSharding(dp_mesh, P("dp"))
 
@@ -418,8 +422,8 @@ def main():
 
     # Replicated 8-way DP policy (FP32 master params) and frozen SFT reference (BF16)
     ref_path = args.ref_ckpt if args.ref_ckpt else args.init_from
-    policy, _ = load_tunix_ckpt(args.init_from, dp_mesh, param_dtype=jnp.float32, remat=args.remat, replicated=True)
-    ref_model, _ = load_tunix_ckpt(ref_path, dp_mesh, param_dtype=jnp.bfloat16, remat=False, replicated=True)
+    policy, _ = load_tunix_model(args.init_from, dp_mesh, param_dtype=jnp.float32, remat=args.remat)
+    ref_model, _ = load_tunix_model(ref_path, dp_mesh, param_dtype=jnp.bfloat16, remat=False)
     ref_graphdef, ref_state = nnx.split(ref_model, nnx.Param)
 
     rollout = TunixBatchedRollout(

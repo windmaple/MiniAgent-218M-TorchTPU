@@ -20,9 +20,8 @@ import jax.numpy as jnp
 import jax.sharding as shd
 import numpy as np
 
-from ckpt_bridge import load_tunix_ckpt
 from tokenizer_utils import MiniAgentTokenizer, parse_tool_calls
-from tunix_rollout import TunixBatchedRollout
+from tunix_rollout import TunixBatchedRollout, load_tunix_model, make_tunix_mesh
 
 
 SUDOKU_TOOL_SCHEMA = [
@@ -299,11 +298,10 @@ def main():
     parser.add_argument("--batch_size", type=int, default=64)
     args = parser.parse_args()
 
-    devices = jax.devices()
-    dp_mesh = shd.Mesh(np.array(devices), ("dp",))
+    dp_mesh = make_tunix_mesh()
     tok = MiniAgentTokenizer()
 
-    model, meta = load_tunix_ckpt(args.ckpt, dp_mesh, param_dtype=jnp.bfloat16, remat=False, replicated=True)
+    model, meta = load_tunix_model(args.ckpt, dp_mesh, param_dtype=jnp.bfloat16, remat=False)
     rollout = TunixBatchedRollout(
         dp_mesh=dp_mesh,
         batch_size=args.batch_size,

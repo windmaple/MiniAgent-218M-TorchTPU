@@ -5,16 +5,127 @@ global attention KV-cache, running the entire prefill + autoregressive decode lo
 single JIT-compiled `jax.lax.fori_loop` sharded across all 8 TPU v5e chips (`dp=8`) with
 replicated 536 MB BF16 weights and zero per-token host synchronization.
 """
-from typing import Dict, List, Optional, Sequence, Tuple
+import glob
+import json
+import os
+import shutil
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import jax
 import jax.numpy as jnp
 import jax.sharding as shd
 import numpy as np
+import orbax.checkpoint as ocp
 from flax import nnx
 from tunix.models.gemma3 import model as tunix_gemma3
+from tunix.models.gemma3 import params_safetensors
 
-from ckpt_bridge import create_tunix_gemma3_270m
+
+def make_tunix_mesh() -> shd.Mesh:
+    """Create 8-way DP mesh `('dp', 'fsdp')` with size-1 `fsdp` for replicated Tunix Gemma3."""
+    return shd.Mesh(np.array(jax.devices()).reshape(-1, 1), ("dp", "fsdp"))
+
+
+def make_tunix_270m_cfg(
+    *,
+    param_dtype: jnp.dtype = jnp.float32,
+    remat: bool = False,
+) -> tunix_gemma3.ModelConfig:
+    """Tunix Gemma 3 270M config with replicated params and DP-sharded activations."""
+    cfg = tunix_gemma3.ModelConfig.gemma3_270m()
+    cfg.shd_config = tunix_gemma3.ShardingConfig(
+        emb_vd=(None, None),
+        q_weight_ndh=(None, None, None),
+        kv_weight_cndh=(None, None, None, None),
+        qkv_weight_cndh=(None, None, None, None),
+        o_weight_nhd=(None, None, None),
+        ffw_weight_df=(None, None),
+        ffw_weight_fd=(None, None),
+        rms_norm_weight=(None,),
+        act_btd=("dp", None, None),
+        act_btf=("dp", None, None),
+        act_btnh=("dp", None, None, None),
+    )
+    cfg.param_dtype = param_dtype
+    cfg.remat_config = tunix_gemma3.RematConfig.BLOCK if remat else tunix_gemma3.RematConfig.NONE
+    return cfg
+
+
+def forward_hidden_tunix(
+    model: tunix_gemma3.Gemma3,
+    input_tokens: jax.Array,
+    positions: jax.Array,
+    attention_mask: jax.Array,
+    compute_dtype: jnp.dtype = jnp.bfloat16,
+) -> jax.Array:
+    """Run Tunix Gemma3 up to `final_norm` without materializing `[B, T, 262144]` logits."""
+    x = model.embedder.encode(input_tokens).astype(compute_dtype)
+    for layer in model.layers:
+        _, x = layer(x, positions, None, attention_mask)
+        x = x.astype(compute_dtype)
+    return model.final_norm(x.astype(jnp.float32)).astype(compute_dtype)
+
+
+def save_tunix_ckpt(
+    model: tunix_gemma3.Gemma3,
+    ckpt_dir: str,
+    meta: Optional[Dict[str, Any]] = None,
+) -> None:
+    """Save Tunix flax.nnx Gemma3 parameters to Orbax (compact BF16, atomic overwrite)."""
+    ckpt_dir = os.path.abspath(os.path.expanduser(ckpt_dir))
+    os.makedirs(os.path.dirname(ckpt_dir), exist_ok=True)
+    tmp_dir = ckpt_dir + ".tmp"
+    if os.path.exists(tmp_dir):
+        shutil.rmtree(tmp_dir)
+    pure = jax.tree.map(lambda x: jnp.asarray(x, dtype=jnp.bfloat16), nnx.to_pure_dict(nnx.state(model, nnx.Param)))
+    ckptr = ocp.StandardCheckpointer()
+    ckptr.save(tmp_dir, pure)
+    ckptr.wait_until_finished()
+    if meta is not None:
+        with open(os.path.join(tmp_dir, "tunix_meta.json"), "w") as f:
+            json.dump(meta, f, indent=2)
+    if os.path.exists(ckpt_dir):
+        shutil.rmtree(ckpt_dir)
+    os.replace(tmp_dir, ckpt_dir)
+
+
+def load_tunix_model(
+    ckpt_dir: str,
+    mesh: shd.Mesh,
+    *,
+    param_dtype: jnp.dtype = jnp.float32,
+    remat: bool = False,
+) -> Tuple[tunix_gemma3.Gemma3, Dict[str, Any]]:
+    """Load Tunix Gemma 3 270M from HF `*.safetensors` (built-in Tunix loader) or Tunix Orbax."""
+    ckpt_dir = os.path.abspath(os.path.expanduser(ckpt_dir))
+    cfg = make_tunix_270m_cfg(param_dtype=param_dtype, remat=remat)
+
+    if glob.glob(os.path.join(ckpt_dir, "*.safetensors")):
+        with jax.set_mesh(mesh):
+            model = params_safetensors.create_model_from_safe_tensors(ckpt_dir, cfg, mesh=mesh, dtype=param_dtype)
+        meta_path = os.path.join(ckpt_dir, "maxtext_meta.json")
+        meta = json.load(open(meta_path)) if os.path.exists(meta_path) else {"source": "hf_safetensors"}
+        print(f"[tunix] Loaded HF safetensors from {ckpt_dir}", flush=True)
+        return model, meta
+
+    with jax.set_mesh(mesh):
+        model = tunix_gemma3.Gemma3(cfg, rngs=nnx.Rngs(0))
+    raw = ocp.StandardCheckpointer().restore(ckpt_dir)
+    rep_shd = shd.NamedSharding(mesh, shd.PartitionSpec())
+    flat_target = dict(nnx.to_flat_state(nnx.state(model, nnx.Param)))
+    flat_restored = dict(nnx.to_flat_state(nnx.State(raw)))
+    str_restored = {tuple(str(p) for p in rp): rv for rp, rv in flat_restored.items()}
+    new_flat = []
+    for path in flat_target:
+        val = flat_restored.get(path, str_restored[tuple(str(p) for p in path)])
+        if isinstance(val, dict) and set(val.keys()) == {"value"}:
+            val = val["value"]
+        new_flat.append((path, jax.device_put(jnp.asarray(np.asarray(val, dtype=np.float32), dtype=param_dtype), rep_shd)))
+    nnx.update(model, nnx.from_flat_state(new_flat))
+    meta_path = os.path.join(ckpt_dir, "tunix_meta.json")
+    meta = json.load(open(meta_path)) if os.path.exists(meta_path) else {}
+    print(f"[tunix] Loaded Orbax checkpoint from {ckpt_dir} (meta={meta})", flush=True)
+    return model, meta
 
 
 def _build_prefill_mask(valid_mask: jax.Array, cache_size: int) -> jax.Array:
@@ -81,9 +192,10 @@ class TunixBatchedRollout:
         self.pad_id = int(pad_id)
 
         # Replicated BF16 inference copy of Tunix Gemma 3 270M (only ~536 MB per chip!)
-        self.infer_model = create_tunix_gemma3_270m(
-            dp_mesh, param_dtype=jnp.bfloat16, remat=False, replicated=True, seed=0
-        )
+        with jax.set_mesh(dp_mesh):
+            self.infer_model = tunix_gemma3.Gemma3(
+                make_tunix_270m_cfg(param_dtype=jnp.bfloat16, remat=False), rngs=nnx.Rngs(0)
+            )
         self._graphdef = nnx.graphdef(self.infer_model)
         self._rep_sharding = shd.NamedSharding(dp_mesh, shd.PartitionSpec())
         self._dp_sharding_2d = shd.NamedSharding(dp_mesh, shd.PartitionSpec("dp", None))
