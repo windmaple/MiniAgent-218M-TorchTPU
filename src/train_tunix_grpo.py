@@ -34,6 +34,7 @@ except ImportError:
     wandb = None
 
 from csp_envs import fmt_tool_resp, make_csp_env
+from sudoku_eval_tunix import HeldOutSudokuEnv, SUDOKU_TOOL_SCHEMA
 from tokenizer_utils import MiniAgentTokenizer, parse_tool_calls
 from tunix_rollout import (
     TunixBatchedRollout,
@@ -43,6 +44,41 @@ from tunix_rollout import (
     save_tunix_ckpt,
 )
 
+SUDOKU_FAMILY_SPECS = {
+    "sudoku_4x4": (2, 2, 7, 12),
+    "sudoku_6x6": (2, 3, 10, 16),
+    "sudoku_9x9_easy": (3, 3, 10, 16),
+    "sudoku_9x9_med": (3, 3, 36, 1),
+}
+
+
+def _build_heldout_sudoku_signatures() -> set:
+    """Collect exact initial board signatures of all 264 held-out Sudoku eval boards."""
+    sigs = set()
+    for br, bc, n_puz, n_blk, base_seed in [
+        (2, 2, 64, 7, 10000),
+        (2, 3, 64, 10, 20000),
+        (3, 3, 40, 10, 30000),
+        (3, 3, 96, 36, 40000),
+    ]:
+        for k in range(n_puz):
+            env = HeldOutSudokuEnv(br, bc, n_blk, seed=base_seed + k)
+            sigs.add(tuple(tuple(r) for r in env.board))
+    return sigs
+
+
+def _make_sudoku_train_env(family: str, seed: int, heldout_sigs: set):
+    """Instantiate a Sudoku training/val env guaranteed disjoint from all 264 held-out boards."""
+    br, bc, n_blk, max_turns = SUDOKU_FAMILY_SPECS[family]
+    cur_seed = seed
+    while True:
+        env = HeldOutSudokuEnv(br, bc, n_blk, seed=cur_seed)
+        if tuple(tuple(r) for r in env.board) not in heldout_sigs:
+            env.tool_schema = SUDOKU_TOOL_SCHEMA
+            env.max_turns = max_turns
+            return env
+        cur_seed += 1_000_003
+
 
 def run_csp_rollouts(
     rollout: TunixBatchedRollout,
@@ -51,9 +87,16 @@ def run_csp_rollouts(
     max_new_tokens: int = 256,
     temperature: float = 0.85,
     top_p: float = 0.95,
+    heldout_sigs: Optional[set] = None,
 ) -> Tuple[List[dict], List[float], List[dict]]:
-    """Run batched multi-turn interactive rollouts across non-Sudoku CSP environments."""
-    envs = [make_csp_env(sp["family"], seed=sp["seed"], difficulty=sp.get("difficulty", "medium")) for sp in specs]
+    """Run batched multi-turn interactive rollouts across CSP or Sudoku environments."""
+    envs = []
+    for sp in specs:
+        fam = sp["family"]
+        if fam in SUDOKU_FAMILY_SPECS:
+            envs.append(_make_sudoku_train_env(fam, seed=sp["seed"], heldout_sigs=heldout_sigs or set()))
+        else:
+            envs.append(make_csp_env(fam, seed=sp["seed"], difficulty=sp.get("difficulty", "medium")))
     states = []
     for sp, env in zip(specs, envs):
         init_blanks = getattr(env, "n_blanks", max(1, env.max_turns - 6))
@@ -119,14 +162,26 @@ def run_csp_rollouts(
     rewards, infos = [], []
     for st in states:
         env = st["env"]
-        solved = 1.0 if st["solved"] else 0.0
-        prog = min(1.0, env.valid_moves / max(1, st["init_blanks"]))
-        pen = 0.06 * env.invalid_moves + 0.08 * st["malformed"]
-        r = solved + 0.35 * prog - pen
+        if st["family"] == "sudoku_9x9_med":
+            correct = 1.0 if getattr(env, "exact_moves", 0) >= 1 else 0.0
+            valid_bonus = 0.25 if (env.valid_moves >= 1 and correct < 0.5) else 0.0
+            pen = 0.10 * env.invalid_moves + 0.12 * st["malformed"]
+            r = correct + valid_bonus - pen
+        elif st["family"] in SUDOKU_FAMILY_SPECS:
+            correct = 1.0 if st["solved"] else 0.0
+            exact_prog = min(1.0, getattr(env, "exact_moves", 0) / max(1, st["init_blanks"]))
+            prog = min(1.0, env.valid_moves / max(1, st["init_blanks"]))
+            pen = 0.06 * env.invalid_moves + 0.08 * st["malformed"]
+            r = correct + 0.25 * exact_prog + 0.15 * prog - pen
+        else:
+            correct = 1.0 if st["solved"] else 0.0
+            prog = min(1.0, env.valid_moves / max(1, st["init_blanks"]))
+            pen = 0.06 * env.invalid_moves + 0.08 * st["malformed"]
+            r = correct + 0.35 * prog - pen
         rewards.append(float(r))
         infos.append({
             "env": st["family"],
-            "correct": solved,
+            "correct": correct,
             "valid_moves": env.valid_moves,
             "invalid_moves": env.invalid_moves,
             "turns": len(st["assistant_texts"]),
@@ -348,6 +403,7 @@ def make_sharded_fused_grpo_loss(
 
 def main():
     parser = argparse.ArgumentParser()
+    parser.add_argument("--env_mode", type=str, default="csp", choices=["csp", "sudoku"], help="Stage 4 non-Sudoku CSP or Stage 5 Sudoku-specific GRPO")
     parser.add_argument("--init_from", type=str, required=True)
     parser.add_argument("--ref_ckpt", type=str, default="", help="Optional separate frozen reference checkpoint (defaults to --init_from)")
     parser.add_argument("--step_offset", type=int, default=0, help="Step offset when continuing Stage 4 GRPO")
@@ -396,8 +452,11 @@ def main():
     global_rollout_batch = args.prompts_per_step * args.group_size
     global_train_batch = args.train_per_device_batch * n_devices
 
+    stage_tag = "stage5_grpo_sudoku" if args.env_mode == "sudoku" else "stage4_grpo"
+    heldout_sigs = _build_heldout_sudoku_signatures() if args.env_mode == "sudoku" else None
+
     print(
-        f"=== Tunix Stage 4 Non-Sudoku CSP GRPO RL (chips={n_devices}) ===\n"
+        f"=== Tunix {stage_tag} ({args.env_mode.upper()} GRPO RL, chips={n_devices}) ===\n"
         f"  global_rollout_B={global_rollout_batch} ({args.prompts_per_step}x{args.group_size}), "
         f"global_train_B={global_train_batch} ({args.train_per_device_batch}/chip), "
         f"T={args.train_seq_len}, P={args.prefill_len}, G={args.max_new_tokens}, "
@@ -412,7 +471,7 @@ def main():
             wb_run = wandb.init(
                 project=args.wandb_project,
                 group=args.wandb_group,
-                name="stage4_grpo_csp",
+                name=stage_tag,
                 dir=args.wandb_dir,
                 config={**vars(args), "n_devices": n_devices, "framework": "tunix-0.1.5"},
             )
@@ -483,36 +542,54 @@ def main():
         opt.update(m, total_grads)
         return nnx.state(m, nnx.Param), nnx.state(opt), gn
 
-    step_plan = [
-        "grid_set_ops", "grid_set_ops", "grid_set_ops", "grid_set_ops",
-        "grid_set_ops_sparse", "grid_set_ops_sparse", "grid_set_ops_sparse", "grid_set_ops_sparse",
-        "futoshiki", "futoshiki",
-        "kenken", "kenken",
-        "graph_coloring", "graph_coloring",
-        "skyscrapers",
-        "minesweeper",
-    ]
-
-    val_specs = []
-    for k in range(32):
-        val_specs.append({"family": "grid_set_ops", "seed": 90_000_000 + k, "difficulty": "medium"})
-    for k in range(32):
-        val_specs.append({"family": "grid_set_ops_sparse", "seed": 96_000_000 + k, "difficulty": "medium"})
-    for k in range(24):
-        val_specs.append({"family": "futoshiki", "seed": 91_000_000 + k, "difficulty": "medium"})
-    for k in range(24):
-        val_specs.append({"family": "kenken", "seed": 92_000_000 + k, "difficulty": "medium"})
-    for k in range(24):
-        val_specs.append({"family": "graph_coloring", "seed": 93_000_000 + k, "difficulty": "medium"})
-    for k in range(12):
-        val_specs.append({"family": "skyscrapers", "seed": 94_000_000 + k, "difficulty": "medium"})
-    for k in range(12):
-        val_specs.append({"family": "minesweeper", "seed": 95_000_000 + k, "difficulty": "medium"})
+    if args.env_mode == "sudoku":
+        step_plan = [
+            "sudoku_4x4", "sudoku_4x4", "sudoku_4x4",
+            "sudoku_6x6", "sudoku_6x6", "sudoku_6x6", "sudoku_6x6", "sudoku_6x6",
+            "sudoku_9x9_easy", "sudoku_9x9_easy", "sudoku_9x9_easy", "sudoku_9x9_easy",
+            "sudoku_9x9_med", "sudoku_9x9_med", "sudoku_9x9_med", "sudoku_9x9_med",
+        ]
+        val_specs = []
+        for k in range(40):
+            val_specs.append({"family": "sudoku_4x4", "seed": 600_000_000 + k})
+        for k in range(40):
+            val_specs.append({"family": "sudoku_6x6", "seed": 610_000_000 + k})
+        for k in range(32):
+            val_specs.append({"family": "sudoku_9x9_easy", "seed": 620_000_000 + k})
+        for k in range(48):
+            val_specs.append({"family": "sudoku_9x9_med", "seed": 630_000_000 + k})
+        train_seed_lo, train_seed_hi = 500_000_000, 590_000_000
+    else:
+        step_plan = [
+            "grid_set_ops", "grid_set_ops", "grid_set_ops", "grid_set_ops",
+            "grid_set_ops_sparse", "grid_set_ops_sparse", "grid_set_ops_sparse", "grid_set_ops_sparse",
+            "futoshiki", "futoshiki",
+            "kenken", "kenken",
+            "graph_coloring", "graph_coloring",
+            "skyscrapers",
+            "minesweeper",
+        ]
+        val_specs = []
+        for k in range(32):
+            val_specs.append({"family": "grid_set_ops", "seed": 90_000_000 + k, "difficulty": "medium"})
+        for k in range(32):
+            val_specs.append({"family": "grid_set_ops_sparse", "seed": 96_000_000 + k, "difficulty": "medium"})
+        for k in range(24):
+            val_specs.append({"family": "futoshiki", "seed": 91_000_000 + k, "difficulty": "medium"})
+        for k in range(24):
+            val_specs.append({"family": "kenken", "seed": 92_000_000 + k, "difficulty": "medium"})
+        for k in range(24):
+            val_specs.append({"family": "graph_coloring", "seed": 93_000_000 + k, "difficulty": "medium"})
+        for k in range(12):
+            val_specs.append({"family": "skyscrapers", "seed": 94_000_000 + k, "difficulty": "medium"})
+        for k in range(12):
+            val_specs.append({"family": "minesweeper", "seed": 95_000_000 + k, "difficulty": "medium"})
+        train_seed_lo, train_seed_hi = 10_000_000, 80_000_000
 
     def run_val_eval(step_num: int) -> Tuple[float, float]:
         rollout.sync_weights_from(policy)
         _, v_rews, v_infos = run_csp_rollouts(
-            rollout, tok, val_specs, max_new_tokens=args.max_new_tokens, temperature=0.0
+            rollout, tok, val_specs, max_new_tokens=args.max_new_tokens, temperature=0.0, heldout_sigs=heldout_sigs
         )
         acc = float(np.mean([inf["correct"] for inf in v_infos])) if v_infos else 0.0
         mr = float(np.mean(v_rews)) if v_rews else 0.0
@@ -520,15 +597,15 @@ def main():
         for inf in v_infos:
             by_env.setdefault(inf["env"], []).append(inf["correct"])
         env_sum = {k: round(float(np.mean(v)), 3) for k, v in sorted(by_env.items())}
-        print(f"[stage4_grpo VAL] step={step_num} | csp_acc={acc*100:.1f}% | mean_r={mr:.3f} | by_env={env_sum}", flush=True)
+        print(f"[{stage_tag} VAL] step={step_num} | acc={acc*100:.1f}% | mean_r={mr:.3f} | by_env={env_sum}", flush=True)
         with open(log_file, "a") as lf:
-            lf.write(json.dumps({"stage": "stage4_grpo", "event": "val", "step": step_num, "val_acc": round(acc, 4), "val_mean_r": round(mr, 4), "by_env": env_sum}) + "\n")
+            lf.write(json.dumps({"stage": stage_tag, "event": "val", "step": step_num, "val_acc": round(acc, 4), "val_mean_r": round(mr, 4), "by_env": env_sum}) + "\n")
         if wb_run is not None:
-            wb_run.log({"val_rl/csp_acc": acc, "val_rl/mean_reward": mr, **{f"val_rl/{k}": v for k, v in env_sum.items()}}, step=step_num)
+            wb_run.log({"val_rl/acc": acc, "val_rl/mean_reward": mr, **{f"val_rl/{k}": v for k, v in env_sum.items()}}, step=step_num)
         return acc, mr
 
     best_val_acc, best_val_r = run_val_eval(args.step_offset)
-    save_tunix_ckpt(policy, os.path.join(out_dir, "best"), meta={"stage": "stage4_grpo", "step": args.step_offset, "val_acc": round(best_val_acc, 4), "val_r": round(best_val_r, 4)})
+    save_tunix_ckpt(policy, os.path.join(out_dir, "best"), meta={"stage": stage_tag, "step": args.step_offset, "val_acc": round(best_val_acc, 4), "val_r": round(best_val_r, 4)})
 
     t_start = time.time()
     reward_hist: List[float] = []
@@ -539,13 +616,13 @@ def main():
         last_step = gstep
         if args.ref_refresh_every > 0 and step > 0 and step % args.ref_refresh_every == 0:
             ref_state = jax.tree.map(lambda x: jnp.asarray(x, dtype=jnp.bfloat16), nnx.state(policy, nnx.Param))
-            print(f"[stage4_grpo] Step {step}: Refreshed ref_model anchor.", flush=True)
+            print(f"[{stage_tag}] Step {step}: Refreshed ref_model anchor.", flush=True)
 
         t_step = time.time()
         all_specs = [
             {
                 "family": step_plan[i % len(step_plan)],
-                "seed": rng.randint(10_000_000, 80_000_000),
+                "seed": rng.randint(train_seed_lo, train_seed_hi),
                 "difficulty": rng.choice(["easy", "medium"]),
             }
             for i in range(args.prompts_per_step)
@@ -554,7 +631,7 @@ def main():
 
         rollout.sync_weights_from(policy)
         states, rewards, infos = run_csp_rollouts(
-            rollout, tok, expanded, max_new_tokens=args.max_new_tokens, temperature=args.temperature, top_p=args.top_p
+            rollout, tok, expanded, max_new_tokens=args.max_new_tokens, temperature=args.temperature, top_p=args.top_p, heldout_sigs=heldout_sigs
         )
         t_rollout = time.time() - t_step
 
@@ -590,7 +667,7 @@ def main():
         n_active = len(xs)
 
         if n_active < 2:
-            print(f"[stage4_grpo] step={step+1:3d}/{args.grpo_steps} | r={mean_r:.3f} | active={n_active} (skipped) | roll={t_rollout:.1f}s", flush=True)
+            print(f"[{stage_tag}] step={step+1:3d}/{args.grpo_steps} | r={mean_r:.3f} | active={n_active} (skipped) | roll={t_rollout:.1f}s", flush=True)
             continue
 
         n_pad = (-n_active) % global_train_batch
@@ -652,7 +729,7 @@ def main():
             by_env.setdefault(inf["env"], []).append(inf["correct"])
         acc_sum = {k: round(float(np.mean(v)), 3) for k, v in sorted(by_env.items())}
         rec = {
-            "stage": "stage4_grpo",
+            "stage": stage_tag,
             "step": gstep,
             "mean_reward": round(mean_r, 4),
             "moving_reward": round(moving_r, 4),
@@ -667,7 +744,7 @@ def main():
             "elapsed_min": round((time.time() - t_start) / 60.0, 1),
         }
         print(
-            f"[stage4_grpo] step={gstep:3d}/{args.step_offset + args.grpo_steps} | r={mean_r:.3f} (ma={moving_r:.3f}) | "
+            f"[{stage_tag}] step={gstep:3d}/{args.step_offset + args.grpo_steps} | r={mean_r:.3f} (ma={moving_r:.3f}) | "
             f"kl={total_kl:.4f} | gn={last_gn:.2f} | mix={mixed_groups}/{args.prompts_per_step} act={n_active}/{global_rollout_batch} | "
             f"acc={acc_sum} | roll={t_rollout:.1f}s tot={dt_step:.1f}s | {rec['elapsed_min']:.1f}m",
             flush=True,
@@ -694,24 +771,24 @@ def main():
             va, vr = run_val_eval(gstep)
             if (va > best_val_acc) or (va == best_val_acc and vr >= best_val_r):
                 best_val_acc, best_val_r = va, vr
-                save_tunix_ckpt(policy, os.path.join(out_dir, "best"), meta={"stage": "stage4_grpo", "step": gstep, "val_acc": round(va, 4), "val_r": round(vr, 4)})
-                print(f"[stage4_grpo] Saved new best (val_acc={va*100:.1f}%)", flush=True)
+                save_tunix_ckpt(policy, os.path.join(out_dir, "best"), meta={"stage": stage_tag, "step": gstep, "val_acc": round(va, 4), "val_r": round(vr, 4)})
+                print(f"[{stage_tag}] Saved new best (val_acc={va*100:.1f}%)", flush=True)
 
         if (step + 1) % args.save_every == 0:
-            save_tunix_ckpt(policy, os.path.join(out_dir, "latest"), meta={"stage": "stage4_grpo", "step": gstep})
+            save_tunix_ckpt(policy, os.path.join(out_dir, "latest"), meta={"stage": stage_tag, "step": gstep})
 
         if (time.time() - t_start) / 3600.0 >= args.max_hours:
-            print(f"[stage4_grpo] Reached max_hours={args.max_hours:.2f}h at step {step+1}. Stopping cleanly.", flush=True)
+            print(f"[{stage_tag}] Reached max_hours={args.max_hours:.2f}h at step {step+1}. Stopping cleanly.", flush=True)
             break
 
     final_acc, final_r = run_val_eval(last_step)
-    save_tunix_ckpt(policy, os.path.join(out_dir, "final"), meta={"stage": "stage4_grpo", "step": last_step, "val_acc": round(final_acc, 4), "val_r": round(final_r, 4)})
+    save_tunix_ckpt(policy, os.path.join(out_dir, "final"), meta={"stage": stage_tag, "step": last_step, "val_acc": round(final_acc, 4), "val_r": round(final_r, 4)})
     if final_acc > best_val_acc or (final_acc == best_val_acc and final_r >= best_val_r):
-        save_tunix_ckpt(policy, os.path.join(out_dir, "best"), meta={"stage": "stage4_grpo", "step": last_step, "val_acc": round(final_acc, 4), "val_r": round(final_r, 4)})
+        save_tunix_ckpt(policy, os.path.join(out_dir, "best"), meta={"stage": stage_tag, "step": last_step, "val_acc": round(final_acc, 4), "val_r": round(final_r, 4)})
     latest_path = os.path.join(out_dir, "latest")
     if os.path.exists(latest_path):
         shutil.rmtree(latest_path, ignore_errors=True)
-    print(f"=== Tunix Stage 4 GRPO Complete | best_val_csp_acc={max(best_val_acc, final_acc)*100:.1f}% ===", flush=True)
+    print(f"=== Tunix {stage_tag} Complete | best_val_acc={max(best_val_acc, final_acc)*100:.1f}% ===", flush=True)
 
     if wb_run is not None:
         try:
