@@ -1,6 +1,6 @@
 """Gemma 3 tokenizer loader (built-in HF AutoTokenizer) and chat/tool-call formatting helpers.
 
-Uses `transformers.AutoTokenizer.from_pretrained("unsloth/gemma-3-270m-it")` directly so the exact
+Uses `transformers.AutoTokenizer.from_pretrained("google/gemma-3-270m-it")` directly so the exact
 same built-in tokenizer object works across data prep, MaxText, and Tunix `VanillaRollout`/`Sampler`.
 """
 import json
@@ -9,7 +9,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from transformers import AutoTokenizer
 
-GEMMA3_TOKENIZER_ID = "unsloth/gemma-3-270m-it"
+GEMMA3_TOKENIZER_ID = "google/gemma-3-270m-it"
 GEMMA3_VOCAB_SIZE = 262_144
 
 DEFAULT_SYSTEM_PROMPT = (

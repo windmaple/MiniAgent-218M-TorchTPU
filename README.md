@@ -60,6 +60,8 @@ Installed in an isolated conda environment on TPU `v5litepod-8` (`python=3.12`):
 conda create -y -n maxtext-tunix python=3.12
 uv pip install --python "$HOME/miniforge3/envs/maxtext-tunix/bin/python" \
   "maxtext[tpu]" "google-tunix>=0.1.8" wandb matplotlib tpu-info datasets transformers sentencepiece sqlalchemy
+# Authenticate with Hugging Face for gated official repos (`google/gemma-3-270m-it`, `google/gemma-4-E2B-it`)
+hf auth login
 ```
 Verified versions: `jax==0.12.1`, `flax==0.12.12`, `maxtext==0.2.7`, `google-tunix==0.1.8`, `optax==0.2.9`, `orbax-checkpoint==0.12.13`, `grain==0.2.19`, `qwix==0.1.10`.
 
