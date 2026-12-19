@@ -9,6 +9,7 @@ the exact 264 held-out Sudoku boards (never seen during training):
   4. sudoku_9x9_deduce_med: 96 single-move 9x9 Medium Sudoku puzzles (36 blanks, seed 40000)
 """
 import argparse
+import glob
 import json
 import os
 import random
@@ -18,6 +19,11 @@ from typing import Any, Dict, List, Tuple
 import jax
 import jax.numpy as jnp
 import numpy as np
+import orbax.checkpoint as ocp
+from flax import nnx
+from jax.sharding import AxisType, NamedSharding, PartitionSpec as P
+from tunix.models.gemma3 import model as tunix_gemma3
+from tunix.models.gemma3 import params_safetensors
 from tunix.rl.rollout import base_rollout, vanilla_rollout
 
 from csp_envs import fmt_grid, fmt_tool_resp
@@ -29,7 +35,37 @@ from tokenizer_utils import (
     load_gemma3_tokenizer,
     parse_tool_calls,
 )
-from tunix_utils import load_tunix_gemma3, make_dp_mesh
+
+
+def load_tunix_gemma3(ckpt_dir: str, mesh: jax.sharding.Mesh) -> Tuple[tunix_gemma3.Gemma3, Dict[str, Any]]:
+    """Load Tunix Gemma 3 270M (BF16) from HF `*.safetensors` or Orbax onto a DP mesh."""
+    ckpt_dir = os.path.abspath(os.path.expanduser(ckpt_dir))
+    cfg = tunix_gemma3.ModelConfig.gemma3_270m(
+        sharding_config=tunix_gemma3.ShardingConfig.get_default_sharding(is_sampling=True)
+    )
+    cfg.param_dtype = jnp.bfloat16
+    cfg.remat_config = tunix_gemma3.RematConfig.NONE
+    if glob.glob(os.path.join(ckpt_dir, "*.safetensors")):
+        with jax.set_mesh(mesh):
+            model = params_safetensors.create_model_from_safe_tensors(
+                ckpt_dir, cfg, mesh=mesh, dtype=jnp.bfloat16
+            )
+        meta_path = os.path.join(ckpt_dir, "maxtext_meta.json")
+        meta = json.load(open(meta_path)) if os.path.exists(meta_path) else {"source": "hf_safetensors"}
+        print(f"[tunix] Loaded HF safetensors from {ckpt_dir}", flush=True)
+        return model, meta
+    with jax.set_mesh(mesh):
+        model = tunix_gemma3.Gemma3(cfg, rngs=nnx.Rngs(0))
+        rep = NamedSharding(mesh, P())
+        target = jax.tree.map(
+            lambda x: jax.ShapeDtypeStruct(x.shape, jnp.bfloat16, sharding=rep),
+            nnx.to_pure_dict(nnx.state(model, nnx.Param)),
+        )
+        nnx.update(model, ocp.StandardCheckpointer().restore(ckpt_dir, target))
+    meta_path = os.path.join(ckpt_dir, "tunix_meta.json")
+    meta = json.load(open(meta_path)) if os.path.exists(meta_path) else {}
+    print(f"[tunix] Loaded Orbax checkpoint from {ckpt_dir} (meta={meta})", flush=True)
+    return model, meta
 
 SUDOKU_TOOL_SCHEMA = [
     {
@@ -301,11 +337,11 @@ def main():
     parser.add_argument("--max_new_tokens", type=int, default=512)
     args = parser.parse_args()
 
-    mesh = make_dp_mesh()
+    mesh = jax.make_mesh((jax.device_count(), 1), ("fsdp", "tp"), axis_types=(AxisType.Auto, AxisType.Auto))
     tok = load_gemma3_tokenizer()
     eos_ids = [tok.convert_tokens_to_ids(EOT_TOKEN), tok.convert_tokens_to_ids(IM_END_TOKEN)]
 
-    model, meta = load_tunix_gemma3(args.ckpt, mesh, param_dtype=jnp.bfloat16, remat=False)
+    model, meta = load_tunix_gemma3(args.ckpt, mesh)
     cache_cfg = base_rollout.CacheConfig(
         cache_size=args.prefill_len + args.max_new_tokens,
         num_layers=18,

@@ -3,27 +3,31 @@
 
 Teaching-oriented implementation using:
 - Tunix native `VanillaRollout` (`tunix.rl.rollout.vanilla_rollout.VanillaRollout`)
-- Simple 8-chip data parallelism (`make_dp_mesh()`, zero `shard_map` or `jax.device_put`)
+- Simple 8-chip data parallelism (`jax.make_mesh((8, 1), ("fsdp", "tp"))`, zero `shard_map` or `jax.device_put`)
 - Grain (`grain.MapDataset`) for shuffling and batching collected RL trajectories
 - Plain unchunked GRPO + Tunix `selective_log_softmax` + `compute_kl_divergence(..., method="low_var_kl")`
   (zero `custom_vjp`, zero fused/chunked kernels)
 - `--env_mode csp` (Stage 4: 7 non-Sudoku CSPs) or `--env_mode sudoku` (Stage 5: disjoint Sudoku boards)
 """
 import argparse
+import glob
 import json
 import os
 import random
 import shutil
 import time
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import grain
 import jax
 import jax.numpy as jnp
 import numpy as np
 import optax
+import orbax.checkpoint as ocp
 from flax import nnx
-from jax.sharding import PartitionSpec as P
+from jax.sharding import AxisType, NamedSharding, PartitionSpec as P
+from tunix.models.gemma3 import model as tunix_gemma3
+from tunix.models.gemma3 import params_safetensors
 from tunix.rl import common as rl_common
 from tunix.rl.rollout import base_rollout, vanilla_rollout
 from tunix.sft import utils as sft_utils
@@ -44,7 +48,60 @@ from tokenizer_utils import (
     parse_tool_calls,
     tokenize_chat_with_assistant_mask,
 )
-from tunix_utils import load_tunix_gemma3, make_dp_mesh, save_tunix_gemma3
+
+
+def load_tunix_gemma3(
+    ckpt_dir: str,
+    mesh: jax.sharding.Mesh,
+    *,
+    param_dtype: jnp.dtype = jnp.float32,
+    remat: bool = False,
+) -> tunix_gemma3.Gemma3:
+    """Load Tunix Gemma 3 270M from HF `*.safetensors` or Orbax onto a DP mesh."""
+    ckpt_dir = os.path.abspath(os.path.expanduser(ckpt_dir))
+    cfg = tunix_gemma3.ModelConfig.gemma3_270m(
+        sharding_config=tunix_gemma3.ShardingConfig.get_default_sharding(is_sampling=True)
+    )
+    cfg.param_dtype = param_dtype
+    cfg.remat_config = tunix_gemma3.RematConfig.BLOCK if remat else tunix_gemma3.RematConfig.NONE
+    if glob.glob(os.path.join(ckpt_dir, "*.safetensors")):
+        with jax.set_mesh(mesh):
+            model = params_safetensors.create_model_from_safe_tensors(
+                ckpt_dir, cfg, mesh=mesh, dtype=param_dtype
+            )
+        print(f"[tunix] Loaded HF safetensors from {ckpt_dir}", flush=True)
+        return model
+    with jax.set_mesh(mesh):
+        model = tunix_gemma3.Gemma3(cfg, rngs=nnx.Rngs(0))
+        rep = NamedSharding(mesh, P())
+        target = jax.tree.map(
+            lambda x: jax.ShapeDtypeStruct(x.shape, param_dtype, sharding=rep),
+            nnx.to_pure_dict(nnx.state(model, nnx.Param)),
+        )
+        nnx.update(model, ocp.StandardCheckpointer().restore(ckpt_dir, target))
+    print(f"[tunix] Loaded Orbax checkpoint from {ckpt_dir}", flush=True)
+    return model
+
+
+def save_tunix_gemma3(model: tunix_gemma3.Gemma3, ckpt_dir: str, meta: Dict[str, Any]) -> None:
+    """Save Tunix Gemma 3 parameters to Orbax in BF16 (atomic swap)."""
+    ckpt_dir = os.path.abspath(os.path.expanduser(ckpt_dir))
+    os.makedirs(os.path.dirname(ckpt_dir), exist_ok=True)
+    tmp_dir = ckpt_dir + ".tmp"
+    if os.path.exists(tmp_dir):
+        shutil.rmtree(tmp_dir)
+    pure = jax.tree.map(
+        lambda x: jnp.asarray(x, dtype=jnp.bfloat16),
+        nnx.to_pure_dict(nnx.state(model, nnx.Param)),
+    )
+    ckptr = ocp.StandardCheckpointer()
+    ckptr.save(tmp_dir, pure)
+    ckptr.wait_until_finished()
+    with open(os.path.join(tmp_dir, "tunix_meta.json"), "w") as f:
+        json.dump(meta, f, indent=2)
+    if os.path.exists(ckpt_dir):
+        shutil.rmtree(ckpt_dir)
+    os.replace(tmp_dir, ckpt_dir)
 
 SUDOKU_FAMILY_SPECS = {
     "sudoku_4x4": (2, 2, 7, 12),
@@ -254,7 +311,7 @@ def main():
     os.makedirs(os.path.dirname(log_file), exist_ok=True)
 
     n_devices = jax.device_count()
-    mesh = make_dp_mesh()
+    mesh = jax.make_mesh((n_devices, 1), ("fsdp", "tp"), axis_types=(AxisType.Auto, AxisType.Auto))
     rng = random.Random(args.seed)
     tok = load_gemma3_tokenizer()
     eot_id = tok.convert_tokens_to_ids(EOT_TOKEN)
@@ -288,9 +345,9 @@ def main():
             print(f"[W&B] Init warning: {e}", flush=True)
 
     ref_path = args.ref_ckpt if args.ref_ckpt else args.init_from
-    policy, _ = load_tunix_gemma3(args.init_from, mesh, param_dtype=jnp.float32, remat=True)
-    ref_model, _ = load_tunix_gemma3(ref_path, mesh, param_dtype=jnp.bfloat16, remat=False)
-    rollout_model, _ = load_tunix_gemma3(args.init_from, mesh, param_dtype=jnp.bfloat16, remat=False)
+    policy = load_tunix_gemma3(args.init_from, mesh, param_dtype=jnp.float32, remat=True)
+    ref_model = load_tunix_gemma3(ref_path, mesh, param_dtype=jnp.bfloat16, remat=False)
+    rollout_model = load_tunix_gemma3(args.init_from, mesh, param_dtype=jnp.bfloat16, remat=False)
 
     cache_cfg = base_rollout.CacheConfig(
         cache_size=args.prefill_len + args.max_new_tokens,

@@ -15,6 +15,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from huggingface_hub import snapshot_download
+from jax.sharding import AxisType
 from transformers import AutoTokenizer
 from tunix.generate import sampler as tunix_sampler
 from tunix.models.gemma4 import config as gemma4_cfg
@@ -22,7 +23,6 @@ from tunix.models.gemma4 import model as gemma4_model
 from tunix.models.gemma4 import params_safetensors as gemma4_params
 
 from sudoku_eval_tunix import HeldOutSudokuEnv
-from tunix_utils import make_dp_mesh
 
 
 def place(row: int, col: int, value: int) -> dict:
@@ -249,7 +249,7 @@ def main():
         if isinstance(tid, int) and tid >= 0 and tid != tok.unk_token_id and tid not in eos_ids:
             eos_ids.append(tid)
 
-    mesh = make_dp_mesh()
+    mesh = jax.make_mesh((jax.device_count(), 1), ("fsdp", "tp"), axis_types=(AxisType.Auto, AxisType.Auto))
     cfg = gemma4_model.ModelConfig.gemma4_e2b_it(
         sharding_config=gemma4_cfg.ShardingConfig.get_default_sharding(is_sampling=True)
     )

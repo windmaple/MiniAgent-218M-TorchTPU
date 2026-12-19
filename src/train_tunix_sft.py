@@ -3,13 +3,15 @@
 
 Teaching-oriented implementation using:
 - Tunix `Gemma3(ModelConfig.gemma3_270m())` loaded from Stage 2 HF `model.safetensors`
-- Simple 8-chip data parallelism (`make_dp_mesh()` + `ShardingConfig.get_default_sharding(is_sampling=True)`)
+- Simple 8-chip data parallelism (`jax.make_mesh((8, 1), ("fsdp", "tp"))`)
 - Grain (`grain.MapDataset`) over packed 2048-token assistant-masked SFT arrays
 - Native Tunix `PeftTrainer.train(train_ds, eval_ds)` with plain unchunked Optax CE loss
 """
 import argparse
+import glob
 import json
 import os
+import shutil
 import time
 from typing import Any, Dict
 
@@ -18,10 +20,61 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import optax
+import orbax.checkpoint as ocp
+from flax import nnx
+from jax.sharding import AxisType, NamedSharding, PartitionSpec as P
+from tunix.models.gemma3 import model as tunix_gemma3
+from tunix.models.gemma3 import params_safetensors
 from tunix.sft import peft_trainer
 from tunix.sft import utils as tunix_sft_utils
 
-from tunix_utils import load_tunix_gemma3, make_dp_mesh, save_tunix_gemma3
+
+def load_tunix_gemma3(ckpt_dir: str, mesh: jax.sharding.Mesh) -> tunix_gemma3.Gemma3:
+    """Load Tunix Gemma 3 270M (FP32, block remat) from HF `*.safetensors` or Orbax."""
+    ckpt_dir = os.path.abspath(os.path.expanduser(ckpt_dir))
+    cfg = tunix_gemma3.ModelConfig.gemma3_270m(
+        sharding_config=tunix_gemma3.ShardingConfig.get_default_sharding(is_sampling=True)
+    )
+    cfg.param_dtype = jnp.float32
+    cfg.remat_config = tunix_gemma3.RematConfig.BLOCK
+    if glob.glob(os.path.join(ckpt_dir, "*.safetensors")):
+        with jax.set_mesh(mesh):
+            model = params_safetensors.create_model_from_safe_tensors(
+                ckpt_dir, cfg, mesh=mesh, dtype=jnp.float32
+            )
+        print(f"[tunix] Loaded HF safetensors from {ckpt_dir}", flush=True)
+        return model
+    with jax.set_mesh(mesh):
+        model = tunix_gemma3.Gemma3(cfg, rngs=nnx.Rngs(0))
+        rep = NamedSharding(mesh, P())
+        target = jax.tree.map(
+            lambda x: jax.ShapeDtypeStruct(x.shape, jnp.float32, sharding=rep),
+            nnx.to_pure_dict(nnx.state(model, nnx.Param)),
+        )
+        nnx.update(model, ocp.StandardCheckpointer().restore(ckpt_dir, target))
+    print(f"[tunix] Loaded Orbax checkpoint from {ckpt_dir}", flush=True)
+    return model
+
+
+def save_tunix_gemma3(model: tunix_gemma3.Gemma3, ckpt_dir: str, meta: Dict[str, Any]) -> None:
+    """Save Tunix Gemma 3 parameters to Orbax in BF16 (atomic swap)."""
+    ckpt_dir = os.path.abspath(os.path.expanduser(ckpt_dir))
+    os.makedirs(os.path.dirname(ckpt_dir), exist_ok=True)
+    tmp_dir = ckpt_dir + ".tmp"
+    if os.path.exists(tmp_dir):
+        shutil.rmtree(tmp_dir)
+    pure = jax.tree.map(
+        lambda x: jnp.asarray(x, dtype=jnp.bfloat16),
+        nnx.to_pure_dict(nnx.state(model, nnx.Param)),
+    )
+    ckptr = ocp.StandardCheckpointer()
+    ckptr.save(tmp_dir, pure)
+    ckptr.wait_until_finished()
+    with open(os.path.join(tmp_dir, "tunix_meta.json"), "w") as f:
+        json.dump(meta, f, indent=2)
+    if os.path.exists(ckpt_dir):
+        shutil.rmtree(ckpt_dir)
+    os.replace(tmp_dir, ckpt_dir)
 
 
 class SftArraySource(grain.sources.RandomAccessDataSource):
@@ -95,7 +148,7 @@ def main():
     os.makedirs(os.path.dirname(log_file), exist_ok=True)
 
     n_devices = jax.device_count()
-    mesh = make_dp_mesh()
+    mesh = jax.make_mesh((n_devices, 1), ("fsdp", "tp"), axis_types=(AxisType.Auto, AxisType.Auto))
 
     sft_dir = os.path.expanduser(args.sft_dir)
     train_x = np.load(os.path.join(sft_dir, "train_x.npy"), mmap_mode="r")
@@ -118,7 +171,7 @@ def main():
         flush=True,
     )
 
-    model, _ = load_tunix_gemma3(args.init_from, mesh, param_dtype=jnp.float32, remat=True)
+    model = load_tunix_gemma3(args.init_from, mesh)
 
     # Grain datasets for train & validation (no manual shuffling/slicing or device_put!)
     train_ds = (
