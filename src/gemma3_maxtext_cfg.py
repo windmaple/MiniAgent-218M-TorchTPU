@@ -71,7 +71,7 @@ def query_tpu_telemetry() -> Dict[str, float]:
     """Query TPU HBM usage and duty cycle via `tpu-info` CLI (non-fatal on error)."""
     try:
         out = subprocess.check_output(
-            ["tpu-info", "--metric", "hbm_usage", "--metric", "duty_cycle"],
+            ["tpu-info", "--metric", "hbm_usage", "--metric", "duty_cycle_percent"],
             stderr=subprocess.DEVNULL,
             timeout=10,
             text=True,

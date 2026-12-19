@@ -22,7 +22,16 @@ from csp_envs import (
     fmt_tool_resp,
     make_csp_env,
 )
-from tokenizer_utils import MiniAgentTokenizer
+from tokenizer_utils import (
+    EOT_TOKEN,
+    IM_END_TOKEN,
+    IM_START_TOKEN,
+    encode_text,
+    format_chat,
+    format_system_prompt,
+    load_gemma3_tokenizer,
+    sanitize_token_ids,
+)
 
 SHARD_SIZE = 50_000_000  # 50M tokens per shard (200 MB uint32 for 262,144 Gemma 3 vocab)
 BASE_DIR = os.path.expanduser("~/data/sudoku_gemma3_270m")
@@ -46,8 +55,8 @@ def tokenize_stream(
 ):
     os.environ["TOKENIZERS_PARALLELISM"] = "true"
     os.environ["RAYON_NUM_THREADS"] = "16"
-    tok = MiniAgentTokenizer()
-    eot = tok.eot_id
+    tok = load_gemma3_tokenizer()
+    eot = tok.convert_tokens_to_ids(EOT_TOKEN)
 
     out_dir = os.path.join(SHARDS_DIR, domain)
     os.makedirs(out_dir, exist_ok=True)
@@ -75,7 +84,10 @@ def tokenize_stream(
 
     def flush_batch(texts):
         nonlocal val_done, val_pos, shard_pos, shard_idx, train_written, docs_seen, last_log
-        encoded = tok.encode_batch(texts)
+        encoded = [
+            sanitize_token_ids(ids, tok.unk_token_id)
+            for ids in tok(texts, add_special_tokens=False)["input_ids"]
+        ]
         docs_seen += len(texts)
         total_len = sum(len(x) + 1 for x in encoded)
         flat = np.empty(total_len, dtype=np.uint32)
@@ -287,8 +299,8 @@ def _generate_csp_trajectory_messages(family: str, seed: int, include_error_reco
 def _gen_synthetic_csp_shard(args):
     shard_idx, target_tokens, base_seed = args
     os.environ["TOKENIZERS_PARALLELISM"] = "false"
-    tok = MiniAgentTokenizer()
-    eot = tok.eot_id
+    tok = load_gemma3_tokenizer()
+    eot = tok.convert_tokens_to_ids(EOT_TOKEN)
     rng = random.Random(base_seed + shard_idx * 1_000_003)
 
     # Weight grid_set_ops (4x4..9x9) + grid_set_ops_sparse (6x6 & 9x9, 24..44 blanks) heavily!
@@ -311,8 +323,8 @@ def _gen_synthetic_csp_shard(args):
         fam = rng.choices(fams, weights=probs, k=1)[0]
         seed = rng.randint(1, 2_000_000_000)
         msgs, tools = _generate_csp_trajectory_messages(fam, seed, include_error_recovery=(rng.random() < 0.12))
-        text = tok.format_chat(msgs, tools=tools, add_generation_prompt=False)
-        ids = tok.encode(text)
+        text = format_chat(msgs, tools=tools, add_generation_prompt=False)
+        ids = encode_text(tok, text)
         n = min(len(ids), target_tokens - pos)
         buf[pos : pos + n] = ids[:n]
         pos += n
@@ -369,7 +381,7 @@ def build_synthetic_csp_shards(n_train_shards: int = 12, val_tokens: int = 10_00
 def _gen_sft_chunk(args):
     chunk_id, n_episodes, base_seed, seq_len = args
     os.environ["TOKENIZERS_PARALLELISM"] = "false"
-    tok = MiniAgentTokenizer()
+    tok = load_gemma3_tokenizer()
     rng = random.Random(base_seed + chunk_id * 99991)
 
     weights = {
@@ -389,9 +401,9 @@ def _gen_sft_chunk(args):
     cur_x: List[int] = []
     cur_y: List[int] = []
 
-    im_start = tok.im_start_id
-    im_end = tok.im_end_id
-    eot = tok.eot_id
+    im_start = tok.convert_tokens_to_ids(IM_START_TOKEN)
+    im_end = tok.convert_tokens_to_ids(IM_END_TOKEN)
+    eot = tok.convert_tokens_to_ids(EOT_TOKEN)
 
     for _ in range(n_episodes):
         fam = rng.choices(fams, weights=probs, k=1)[0]
@@ -402,15 +414,15 @@ def _gen_sft_chunk(args):
         ep_ids: List[int] = []
         ep_mask: List[bool] = []
         sys_added = False
-        nl_ids = tok.encode("\n")
+        nl_ids = encode_text(tok, "\n")
         for m in msgs:
             role = m["role"]
             content = m["content"]
             if role == "system" and tools and not sys_added:
                 sys_added = True
-                content = tok.format_system_prompt(tools=tools, custom_system=content)
-            header_ids = [im_start] + tok.encode(f"{role}\n")
-            body_ids = tok.encode(content)
+                content = format_system_prompt(tools=tools, custom_system=content)
+            header_ids = [im_start] + encode_text(tok, f"{role}\n")
+            body_ids = encode_text(tok, content)
             tail_ids = [im_end] + nl_ids
             ep_ids.extend(header_ids)
             ep_mask.extend([False] * len(header_ids))
@@ -509,7 +521,7 @@ def main():
     SFT_DIR = os.path.join(BASE_DIR, "sft")
 
     # Pre-download tokenizer once
-    MiniAgentTokenizer()
+    load_gemma3_tokenizer()
 
     if args.only in ("all", "csp"):
         build_synthetic_csp_shards(n_train_shards=args.n_csp_shards, val_tokens=10_000_000)

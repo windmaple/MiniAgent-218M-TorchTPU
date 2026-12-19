@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Strictly Held-Out 264-Board Zero-Shot Sudoku Evaluation Suite (Tunix flax.nnx on 8x TPU v5e).
+"""Strictly Held-Out 264-Board Sudoku Evaluation Suite (Tunix native VanillaRollout, 8x TPU v5e).
 
-Evaluates any MaxText Orbax checkpoint (Stages 1-2) or Tunix Orbax checkpoint (Stages 3-4)
-across the exact same 264 held-out Sudoku boards (NEVER seen during training):
+Evaluates any Stage 1-5 Gemma 3 270M checkpoint (HF safetensors or Tunix Orbax) across
+the exact 264 held-out Sudoku boards (never seen during training):
   1. sudoku_4x4_play:       64 full interactive 4x4 Sudoku games (2x2 boxes, 7 blanks, seed 10000)
   2. sudoku_6x6_play:       64 full interactive 6x6 Sudoku games (2x3 boxes, 10 blanks, seed 20000)
   3. sudoku_9x9_play_easy:  40 full interactive 9x9 Sudoku games (3x3 boxes, 10 blanks, seed 30000)
@@ -17,12 +17,18 @@ from typing import Any, Dict, List, Tuple
 
 import jax
 import jax.numpy as jnp
-import jax.sharding as shd
 import numpy as np
+from tunix.rl.rollout import base_rollout, vanilla_rollout
 
-from tokenizer_utils import MiniAgentTokenizer, parse_tool_calls
-from tunix_rollout import TunixBatchedRollout, load_tunix_model, make_tunix_mesh
-
+from tokenizer_utils import (
+    EOT_TOKEN,
+    IM_END_TOKEN,
+    encode_text,
+    format_chat,
+    load_gemma3_tokenizer,
+    parse_tool_calls,
+)
+from tunix_utils import load_tunix_gemma3, make_dp_mesh
 
 SUDOKU_TOOL_SCHEMA = [
     {
@@ -104,7 +110,12 @@ class HeldOutSudokuEnv:
                 if self.board[r][c] != 0:
                     saved = self.board[r][c]
                     self.board[r][c] = 0
-                    if any(len(self.get_candidates(rr, cc)) == 1 for rr in range(self.n) for cc in range(self.n) if self.board[rr][cc] == 0):
+                    if any(
+                        len(self.get_candidates(rr, cc)) == 1
+                        for rr in range(self.n)
+                        for cc in range(self.n)
+                        if self.board[rr][cc] == 0
+                    ):
                         blanked += 1
                     else:
                         self.board[r][c] = saved
@@ -130,9 +141,9 @@ class HeldOutSudokuEnv:
         b_idx = 1
         for br in range(0, self.n, self.box_r):
             for bc in range(0, self.n, self.box_c):
-                r_range = f"R{br+1}..R{br+self.box_r}"
-                c_range = f"C{bc+1}..C{bc+self.box_c}"
-                lines.append(f"Box {b_idx}: rows {r_range}, cols {c_range}")
+                lines.append(
+                    f"Box {b_idx}: rows R{br+1}..R{br+self.box_r}, cols C{bc+1}..C{bc+self.box_c}"
+                )
                 b_idx += 1
         return "; ".join(lines)
 
@@ -199,14 +210,16 @@ class HeldOutSudokuEnv:
 
 
 def eval_sudoku_suite(
-    rollout: TunixBatchedRollout,
-    tok: MiniAgentTokenizer,
+    rollout: vanilla_rollout.VanillaRollout,
+    tok,
+    eos_ids: List[int],
     box_r: int,
     box_c: int,
     n_puzzles: int,
     n_blanks: int,
     base_seed: int,
     max_turns: int,
+    prefill_len: int,
     max_new_tokens: int,
 ) -> Dict[str, Any]:
     envs = [HeldOutSudokuEnv(box_r, box_c, n_blanks=n_blanks, seed=base_seed + i) for i in range(n_puzzles)]
@@ -223,8 +236,16 @@ def eval_sudoku_suite(
         }
         for e in envs
     ]
+    rollout_cfg = base_rollout.RolloutConfig(
+        max_tokens_to_generate=max_new_tokens,
+        max_prompt_length=prefill_len,
+        temperature=0.0,
+        top_p=None,
+        eos_tokens=eos_ids,
+    )
+    eos_set = set(eos_ids)
 
-    for turn in range(max_turns):
+    for _ in range(max_turns):
         active = [i for i, st in enumerate(states) if not st["done"]]
         if not active:
             break
@@ -233,16 +254,21 @@ def eval_sudoku_suite(
             msgs = states[i]["messages"]
             if len(msgs) > 14:
                 msgs = msgs[:2] + msgs[-12:]
-            prompts.append(tok.encode(tok.format_chat(msgs, tools=SUDOKU_TOOL_SCHEMA, add_generation_prompt=True)))
-        gens = rollout.generate_many(prompts, max_new_tokens=max_new_tokens, temperature=0.0)
+            prompts.append(
+                encode_text(tok, format_chat(msgs, tools=SUDOKU_TOOL_SCHEMA, add_generation_prompt=True))[-prefill_len:]
+            )
+        # Pad active prompts up to fixed suite size (multiple of 8 chips) for one single rollout call
+        padded = prompts + [prompts[0]] * (n_puzzles - len(prompts))
+        out = rollout.generate(None, rollout_cfg, prompt_token_ids=padded)
+        gens = [[int(t) for t in np.asarray(toks).tolist()] for toks in out.tokens[: len(active)]]
         for i, g_ids in zip(active, gens):
             st = states[i]
             st["turns"] += 1
             st["turn_toks"].append(len(g_ids))
-            hit_eos = any(t in (tok.im_end_id, tok.eot_id) for t in g_ids)
+            hit_eos = any(t in eos_set for t in g_ids)
             if len(g_ids) >= max_new_tokens and not hit_eos:
                 st["truncated_turns"] += 1
-            clean = [t for t in g_ids if t not in (tok.im_end_id, tok.eot_id)]
+            clean = [t for t in g_ids if t not in eos_set]
             txt = tok.decode(clean, skip_special_tokens=False).strip()
             st["messages"].append({"role": "assistant", "content": txt})
             calls, _ = parse_tool_calls(txt)
@@ -251,7 +277,10 @@ def eval_sudoku_suite(
                 continue
             st["format_ok"] += 1
             resp, solved = st["env"].step(calls[0].get("arguments", {}))
-            st["messages"].append({"role": "tool", "content": f"<tool_response>\n{json.dumps(resp, ensure_ascii=False)}\n</tool_response>"})
+            st["messages"].append({
+                "role": "tool",
+                "content": f"<tool_response>\n{json.dumps(resp, ensure_ascii=False)}\n</tool_response>",
+            })
             if solved:
                 st["solved"] = True
                 st["done"] = True
@@ -290,41 +319,43 @@ def eval_sudoku_suite(
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--ckpt", type=str, required=True, help="MaxText or Tunix Orbax checkpoint directory")
+    parser.add_argument("--ckpt", type=str, required=True, help="HF safetensors or Tunix Orbax checkpoint dir")
     parser.add_argument("--label", type=str, required=True)
     parser.add_argument("--out_json", type=str, required=True)
     parser.add_argument("--prefill_len", type=int, default=1536)
     parser.add_argument("--max_new_tokens", type=int, default=512)
-    parser.add_argument("--batch_size", type=int, default=64)
     args = parser.parse_args()
 
-    dp_mesh = make_tunix_mesh()
-    tok = MiniAgentTokenizer()
+    mesh = make_dp_mesh()
+    tok = load_gemma3_tokenizer()
+    eos_ids = [tok.convert_tokens_to_ids(EOT_TOKEN), tok.convert_tokens_to_ids(IM_END_TOKEN)]
 
-    model, meta = load_tunix_model(args.ckpt, dp_mesh, param_dtype=jnp.bfloat16, remat=False)
-    rollout = TunixBatchedRollout(
-        dp_mesh=dp_mesh,
-        batch_size=args.batch_size,
-        prefill_len=args.prefill_len,
-        max_new_tokens=args.max_new_tokens,
-        eos_ids=(tok.eot_id, tok.im_end_id),
-        pad_id=tok.pad_id,
-        small_batch_size=min(32, args.batch_size),
+    model, meta = load_tunix_gemma3(args.ckpt, mesh, param_dtype=jnp.bfloat16, remat=False)
+    cache_cfg = base_rollout.CacheConfig(
+        cache_size=args.prefill_len + args.max_new_tokens,
+        num_layers=18,
+        num_kv_heads=1,
+        head_dim=256,
     )
-    rollout.sync_weights_from(model)
 
     t0 = time.time()
-    results = {"label": args.label, "ckpt": args.ckpt, "ckpt_meta": meta}
+    results: Dict[str, Any] = {"label": args.label, "ckpt": args.ckpt, "ckpt_meta": meta}
     suites = [
         ("sudoku_4x4_play", 2, 2, 64, 7, 10000, 12),
         ("sudoku_6x6_play", 2, 3, 64, 10, 20000, 16),
         ("sudoku_9x9_play_easy", 3, 3, 40, 10, 30000, 16),
         ("sudoku_9x9_deduce_med", 3, 3, 96, 36, 40000, 1),
     ]
-    for name, br, bc, n_puz, n_blk, seed, mturns in suites:
-        res = eval_sudoku_suite(rollout, tok, br, bc, n_puz, n_blk, seed, mturns, args.max_new_tokens)
-        results[name] = res
-        print(f"[SUDOKU EVAL | {args.label}] {name}: {res}", flush=True)
+    with jax.set_mesh(mesh):
+        rollout = vanilla_rollout.VanillaRollout(model, tok, cache_cfg)
+        for name, br, bc, n_puz, n_blk, seed, mturns in suites:
+            res = eval_sudoku_suite(
+                rollout, tok, eos_ids, br, bc, n_puz, n_blk, seed, mturns,
+                prefill_len=args.prefill_len,
+                max_new_tokens=args.max_new_tokens,
+            )
+            results[name] = res
+            print(f"[SUDOKU EVAL | {args.label}] {name}: {res}", flush=True)
 
     results["elapsed_sec"] = round(time.time() - t0, 1)
     out_json = os.path.abspath(os.path.expanduser(args.out_json))
