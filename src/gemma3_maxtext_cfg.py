@@ -51,9 +51,7 @@ def build_maxtext_gemma3_270m_config(extra_overrides: Optional[List[str]] = None
 
 def estimate_flops_per_token(seq_len: int) -> float:
     """Exact FLOPs/token for Gemma 3 270M hybrid 5:1 sliding/global attention + 262k LM head."""
-    n_layers = 18
-    n_slide = 15
-    n_full = 3
+    n_slide, n_full = 15, 3
     attn_dim = 4 * 256  # n_heads * head_dim
     slide_ctx = min(seq_len, 512)
     return float(

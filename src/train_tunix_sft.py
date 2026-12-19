@@ -86,7 +86,6 @@ def main():
     parser.add_argument("--grad_clip", type=float, default=1.0)
     parser.add_argument("--min_lr_ratio", type=float, default=0.05)
     parser.add_argument("--eval_every", type=int, default=500)
-    parser.add_argument("--remat", action="store_true", default=True)
     parser.add_argument("--seed", type=int, default=123)
     args = parser.parse_args()
 
@@ -119,7 +118,7 @@ def main():
         flush=True,
     )
 
-    model, _ = load_tunix_gemma3(args.init_from, mesh, param_dtype=jnp.float32, remat=args.remat)
+    model, _ = load_tunix_gemma3(args.init_from, mesh, param_dtype=jnp.float32, remat=True)
 
     # Grain datasets for train & validation (no manual shuffling/slicing or device_put!)
     train_ds = (
@@ -173,7 +172,6 @@ def main():
 
     elapsed_min = (time.time() - t0) / 60.0
     meta = {"stage": "stage3_sft", "steps": max_steps, "elapsed_min": round(elapsed_min, 2)}
-    save_tunix_gemma3(model, os.path.join(out_dir, "final"), meta=meta)
     save_tunix_gemma3(model, os.path.join(out_dir, "best"), meta=meta)
     with open(log_file, "a") as lf:
         lf.write(json.dumps({"event": "complete", **meta}) + "\n")

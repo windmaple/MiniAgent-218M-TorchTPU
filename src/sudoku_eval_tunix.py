@@ -20,6 +20,7 @@ import jax.numpy as jnp
 import numpy as np
 from tunix.rl.rollout import base_rollout, vanilla_rollout
 
+from csp_envs import fmt_grid, fmt_tool_resp
 from tokenizer_utils import (
     EOT_TOKEN,
     IM_END_TOKEN,
@@ -45,16 +46,6 @@ SUDOKU_TOOL_SCHEMA = [
         },
     }
 ]
-
-
-def fmt_board(board: List[List[int]], box_r: int, box_c: int) -> str:
-    n = len(board)
-    header = "    " + " ".join(f"C{c+1}" for c in range(n))
-    lines = [header]
-    for r in range(n):
-        row_s = " ".join(f"{board[r][c]:2d}" if board[r][c] > 0 else " ." for c in range(n))
-        lines.append(f"R{r+1:2d} {row_s}")
-    return "\n".join(lines)
 
 
 def _generate_valid_sudoku(box_r: int, box_c: int, rng: random.Random) -> List[List[int]]:
@@ -159,7 +150,7 @@ class HeldOutSudokuEnv:
             f"1. Every row contains 1..{self.n} with no repeats.\n"
             f"2. Every column contains 1..{self.n} with no repeats.\n"
             f"3. Every {self.box_r}x{self.box_c} Box ({self._box_groups_text()}) contains 1..{self.n} with no repeats.\n\n"
-            f"Current board:\n{fmt_board(self.board, self.box_r, self.box_c)}\n\n"
+            f"Current board:\n{fmt_grid(self.board)}\n\n"
             f"Fill one empty cell using the `place` tool."
         )
         return [{"role": "system", "content": sys_msg}, {"role": "user", "content": user_msg}]
@@ -195,7 +186,7 @@ class HeldOutSudokuEnv:
         if v == self.solution[r][c]:
             self.exact_moves += 1
         solved = self.is_solved()
-        return {"ok": True, "solved": solved, "board": fmt_board(self.board, self.box_r, self.box_c)}, solved
+        return {"ok": True, "solved": solved, "board": fmt_grid(self.board)}, solved
 
     def is_solved(self) -> bool:
         full = set(range(1, self.n + 1))
@@ -277,41 +268,25 @@ def eval_sudoku_suite(
                 continue
             st["format_ok"] += 1
             resp, solved = st["env"].step(calls[0].get("arguments", {}))
-            st["messages"].append({
-                "role": "tool",
-                "content": f"<tool_response>\n{json.dumps(resp, ensure_ascii=False)}\n</tool_response>",
-            })
+            st["messages"].append({"role": "tool", "content": fmt_tool_resp(resp)})
             if solved:
                 st["solved"] = True
                 st["done"] = True
             elif st["env"].invalid_moves >= 4:
                 st["done"] = True
 
-    all_recs = [
-        {
-            "solved": 1.0 if st["solved"] else 0.0,
-            "cell_acc": st["env"].exact_moves / max(1, st["env"].n_blanks),
-            "valid_moves": st["env"].valid_moves,
-            "invalid_moves": st["env"].invalid_moves,
-            "exact_first_move": 1.0 if st["env"].exact_moves >= 1 else 0.0,
-            "format_rate": st["format_ok"] / max(1, st["turns"]),
-            "turn_toks": st["turn_toks"],
-            "truncated_turns": st["truncated_turns"],
-        }
-        for st in states
-    ]
-    tot_v = sum(r["valid_moves"] for r in all_recs)
-    tot_inv = sum(r["invalid_moves"] for r in all_recs)
-    toks_all = [t for r in all_recs for t in r["turn_toks"]]
+    tot_v = sum(st["env"].valid_moves for st in states)
+    tot_inv = sum(st["env"].invalid_moves for st in states)
+    toks_all = [t for st in states for t in st["turn_toks"]]
     return {
-        "n": len(all_recs),
-        "solve_rate_pct": round(float(np.mean([r["solved"] for r in all_recs])) * 100.0, 2),
-        "cell_acc_pct": round(float(np.mean([r["cell_acc"] for r in all_recs])) * 100.0, 2),
+        "n": len(states),
+        "solve_rate_pct": round(float(np.mean([1.0 if st["solved"] else 0.0 for st in states])) * 100.0, 2),
+        "cell_acc_pct": round(float(np.mean([st["env"].exact_moves / max(1, st["env"].n_blanks) for st in states])) * 100.0, 2),
         "valid_move_rate_pct": round(tot_v / max(1, tot_v + tot_inv) * 100.0, 2),
-        "exact_first_move_pct": round(float(np.mean([r["exact_first_move"] for r in all_recs])) * 100.0, 2),
-        "format_rate_pct": round(float(np.mean([r["format_rate"] for r in all_recs])) * 100.0, 2),
-        "truncated_episodes": int(sum(1 for r in all_recs if r["truncated_turns"] > 0)),
-        "truncated_turns": int(sum(r["truncated_turns"] for r in all_recs)),
+        "exact_first_move_pct": round(float(np.mean([1.0 if st["env"].exact_moves >= 1 else 0.0 for st in states])) * 100.0, 2),
+        "format_rate_pct": round(float(np.mean([st["format_ok"] / max(1, st["turns"]) for st in states])) * 100.0, 2),
+        "truncated_episodes": int(sum(1 for st in states if st["truncated_turns"] > 0)),
+        "truncated_turns": int(sum(st["truncated_turns"] for st in states)),
         "med_toks_per_turn": int(np.median(toks_all)) if toks_all else 0,
         "max_toks_per_turn": int(max(toks_all)) if toks_all else 0,
     }

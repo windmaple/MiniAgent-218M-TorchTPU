@@ -2,8 +2,8 @@
 """Parallel data preparation for randomly-initialized Gemma 3 270M (Zero-Sudoku anti-contamination).
 
 Outputs everything under ~/data/sudoku_gemma3_270m/:
-  - shards/{fineweb_edu,cosmopedia,finemath,code,synthetic_csp}/train_*.bin + val.bin (uint32 for 262,144 vocab)
-  - sft/{train_x,train_y,val_x,val_y}.npy (packed 2048-token assistant-masked SFT, int32)
+  - shards/{fineweb_edu,cosmopedia,finemath,code}/train_*.bin + val.bin (uint32 for 262,144 vocab, 0% CSP)
+  - sft/{train_x,train_y,val_x,val_y}.npy (packed 2048-token assistant-masked non-Sudoku CSP SFT, int32)
 """
 import argparse
 import json
@@ -16,21 +16,12 @@ from typing import Dict, List, Tuple
 import numpy as np
 from datasets import load_dataset
 
-from csp_envs import (
-    CSP_ENV_FAMILIES,
-    fmt_tool_call,
-    fmt_tool_resp,
-    make_csp_env,
-)
+from csp_envs import fmt_tool_call, fmt_tool_resp, make_csp_env
 from tokenizer_utils import (
     EOT_TOKEN,
-    IM_END_TOKEN,
-    IM_START_TOKEN,
-    encode_text,
-    format_chat,
-    format_system_prompt,
     load_gemma3_tokenizer,
     sanitize_token_ids,
+    tokenize_chat_with_assistant_mask,
 )
 
 SHARD_SIZE = 50_000_000  # 50M tokens per shard (200 MB uint32 for 262,144 Gemma 3 vocab)
@@ -230,7 +221,7 @@ def _generate_csp_trajectory_messages(family: str, seed: int, include_error_reco
     tools = env.tool_schema
 
     did_error = False
-    for turn in range(env.max_turns):
+    for _ in range(env.max_turns):
         if family == "minesweeper":
             moves = env.deducible_moves()
             if not moves:
@@ -296,84 +287,6 @@ def _generate_csp_trajectory_messages(family: str, seed: int, include_error_reco
     return msgs, tools
 
 
-def _gen_synthetic_csp_shard(args):
-    shard_idx, target_tokens, base_seed = args
-    os.environ["TOKENIZERS_PARALLELISM"] = "false"
-    tok = load_gemma3_tokenizer()
-    eot = tok.convert_tokens_to_ids(EOT_TOKEN)
-    rng = random.Random(base_seed + shard_idx * 1_000_003)
-
-    # Weight grid_set_ops (4x4..9x9) + grid_set_ops_sparse (6x6 & 9x9, 24..44 blanks) heavily!
-    weights = {
-        "grid_set_ops": 0.26,
-        "grid_set_ops_sparse": 0.24,
-        "futoshiki": 0.14,
-        "kenken": 0.14,
-        "graph_coloring": 0.10,
-        "skyscrapers": 0.06,
-        "minesweeper": 0.06,
-    }
-    fams = list(weights.keys())
-    probs = [weights[f] for f in fams]
-
-    buf = np.empty(target_tokens, dtype=np.uint32)
-    pos = 0
-    docs = 0
-    while pos < target_tokens:
-        fam = rng.choices(fams, weights=probs, k=1)[0]
-        seed = rng.randint(1, 2_000_000_000)
-        msgs, tools = _generate_csp_trajectory_messages(fam, seed, include_error_recovery=(rng.random() < 0.12))
-        text = format_chat(msgs, tools=tools, add_generation_prompt=False)
-        ids = encode_text(tok, text)
-        n = min(len(ids), target_tokens - pos)
-        buf[pos : pos + n] = ids[:n]
-        pos += n
-        if pos < target_tokens:
-            buf[pos] = eot
-            pos += 1
-        docs += 1
-
-    out_dir = os.path.join(SHARDS_DIR, "synthetic_csp")
-    os.makedirs(out_dir, exist_ok=True)
-    if shard_idx < 0:
-        write_shard(os.path.join(out_dir, "val.bin"), buf)
-    else:
-        write_shard(os.path.join(out_dir, f"train_{shard_idx:04d}.bin"), buf)
-    return shard_idx, pos, docs
-
-
-def build_synthetic_csp_shards(n_train_shards: int = 12, val_tokens: int = 10_000_000):
-    out_dir = os.path.join(SHARDS_DIR, "synthetic_csp")
-    meta_path = os.path.join(out_dir, "meta.json")
-    if os.path.exists(meta_path):
-        with open(meta_path) as f:
-            meta = json.load(f)
-        if meta.get("num_train_shards", 0) >= n_train_shards:
-            print(f"[synthetic_csp] Already complete ({meta['total_train_tokens']/1e6:.1f}M tok). Skipping.", flush=True)
-            return meta
-
-    t0 = time.time()
-    jobs = [(-1, val_tokens, 900000)] + [(i, SHARD_SIZE, 100000) for i in range(n_train_shards)]
-    workers = min(len(jobs), max(1, (os.cpu_count() or 16) // 2))
-    print(f"[synthetic_csp] Generating {n_train_shards}x{SHARD_SIZE//1_000_000}M train + {val_tokens/1e6:.0f}M val tokens across {workers} workers...", flush=True)
-    with ProcessPoolExecutor(max_workers=workers) as ex:
-        res = list(ex.map(_gen_synthetic_csp_shard, jobs))
-    total_train = sum(pos for idx, pos, _ in res if idx >= 0)
-    total_docs = sum(docs for _, _, docs in res)
-    meta = {
-        "domain": "synthetic_csp",
-        "num_train_shards": n_train_shards,
-        "total_train_tokens": int(total_train),
-        "val_tokens": int(val_tokens),
-        "docs_seen": int(total_docs),
-        "elapsed_sec": round(time.time() - t0, 1),
-    }
-    with open(meta_path, "w") as f:
-        json.dump(meta, f, indent=2)
-    print(f"[synthetic_csp] DONE! {total_train/1e6:.1f}M train tok ({total_docs:,} episodes) in {time.time()-t0:.1f}s", flush=True)
-    return meta
-
-
 # ============================================================
 # Stage 3 Assistant-Masked SFT Dataset Builder (Zero Sudoku!)
 # ============================================================
@@ -400,9 +313,6 @@ def _gen_sft_chunk(args):
     seqs_x, seqs_y = [], []
     cur_x: List[int] = []
     cur_y: List[int] = []
-
-    im_start = tok.convert_tokens_to_ids(IM_START_TOKEN)
-    im_end = tok.convert_tokens_to_ids(IM_END_TOKEN)
     eot = tok.convert_tokens_to_ids(EOT_TOKEN)
 
     for _ in range(n_episodes):
@@ -410,28 +320,7 @@ def _gen_sft_chunk(args):
         seed = rng.randint(1, 2_000_000_000)
         msgs, tools = _generate_csp_trajectory_messages(fam, seed, include_error_recovery=(rng.random() < 0.22))
 
-        # Tokenize message by message to create exact assistant-only mask with UNIFIED <tools> formatting!
-        ep_ids: List[int] = []
-        ep_mask: List[bool] = []
-        sys_added = False
-        nl_ids = encode_text(tok, "\n")
-        for m in msgs:
-            role = m["role"]
-            content = m["content"]
-            if role == "system" and tools and not sys_added:
-                sys_added = True
-                content = format_system_prompt(tools=tools, custom_system=content)
-            header_ids = [im_start] + encode_text(tok, f"{role}\n")
-            body_ids = encode_text(tok, content)
-            tail_ids = [im_end] + nl_ids
-            ep_ids.extend(header_ids)
-            ep_mask.extend([False] * len(header_ids))
-            ep_ids.extend(body_ids)
-            ep_mask.extend([role == "assistant"] * len(body_ids))
-            ep_ids.extend(tail_ids)
-            # Supervise <end_of_turn> for assistant turns so model learns to stop cleanly!
-            ep_mask.extend([role == "assistant"] * len(tail_ids))
-
+        ep_ids, ep_mask = tokenize_chat_with_assistant_mask(tok, msgs, tools=tools)
         ep_ids.append(eot)
         ep_mask.append(False)
 
@@ -510,9 +399,8 @@ def run_web_domain(spec):
 def main():
     global BASE_DIR, SHARDS_DIR, SFT_DIR
     parser = argparse.ArgumentParser()
-    parser.add_argument("--only", type=str, default="all", choices=["all", "web", "csp", "sft"])
+    parser.add_argument("--only", type=str, default="all", choices=["all", "web", "sft"])
     parser.add_argument("--base_dir", type=str, default=BASE_DIR)
-    parser.add_argument("--n_csp_shards", type=int, default=32, help="Number of 50M-token synthetic CSP shards (32 = 1.6B tok)")
     parser.add_argument("--n_sft_episodes", type=int, default=120_000)
     args = parser.parse_args()
 
@@ -522,9 +410,6 @@ def main():
 
     # Pre-download tokenizer once
     load_gemma3_tokenizer()
-
-    if args.only in ("all", "csp"):
-        build_synthetic_csp_shards(n_train_shards=args.n_csp_shards, val_tokens=10_000_000)
 
     if args.only in ("all", "sft"):
         build_sft_dataset(n_train_episodes=args.n_sft_episodes, n_val_episodes=2_500, seq_len=2048)

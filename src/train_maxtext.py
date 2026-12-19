@@ -210,7 +210,6 @@ def main():
     parser.add_argument("--adam_b1", type=float, default=0.9)
     parser.add_argument("--adam_b2", type=float, default=0.95)
     parser.add_argument("--grad_clip", type=float, default=1.0)
-    parser.add_argument("--z_loss_multiplier", type=float, default=1e-4)
     parser.add_argument("--steps", type=int, default=29500)
     parser.add_argument("--warmup_steps_fraction", type=float, default=0.02)
     parser.add_argument("--lr_schedule_type", type=str, default="wsd", choices=["wsd", "cosine"])
@@ -258,7 +257,6 @@ def main():
         f"adam_b1={args.adam_b1}",
         f"adam_b2={args.adam_b2}",
         f"gradient_clipping_threshold={args.grad_clip}",
-        f"z_loss_multiplier={args.z_loss_multiplier}",
         f"lr_schedule_type={args.lr_schedule_type}",
         f"warmup_steps_fraction={args.warmup_steps_fraction}",
         f"learning_rate_final_fraction={args.min_lr_ratio}",
@@ -269,8 +267,7 @@ def main():
     ]
     config = build_maxtext_gemma3_270m_config(overrides)
     global_batch = args.per_device_batch_size * n_devices
-    toks_per_micro = global_batch * args.seq_len
-    toks_per_step = toks_per_micro * args.grad_accum
+    toks_per_step = global_batch * args.seq_len * args.grad_accum
     mt_mesh = maxtext_utils.get_mesh_from_config(config)
 
     create_fn, abstract_model = model_creation_utils.create_nnx_abstract_model(config, mt_mesh)

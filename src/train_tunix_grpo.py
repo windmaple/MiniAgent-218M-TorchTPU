@@ -38,12 +38,11 @@ from sudoku_eval_tunix import HeldOutSudokuEnv, SUDOKU_TOOL_SCHEMA
 from tokenizer_utils import (
     EOT_TOKEN,
     IM_END_TOKEN,
-    IM_START_TOKEN,
     encode_text,
     format_chat,
-    format_system_prompt,
     load_gemma3_tokenizer,
     parse_tool_calls,
+    tokenize_chat_with_assistant_mask,
 )
 from tunix_utils import load_tunix_gemma3, make_dp_mesh, save_tunix_gemma3
 
@@ -112,7 +111,6 @@ def run_multi_turn_rollouts(
             "env": env,
             "tools": env.tool_schema,
             "messages": env.prompt_messages(),
-            "assistant_texts": [],
             "done": False,
             "solved": False,
             "init_blanks": max(1, init_blanks),
@@ -149,7 +147,6 @@ def run_multi_turn_rollouts(
             st = states[idx]
             clean_ids = [t for t in g_ids if t not in eos_set]
             text = tok.decode(clean_ids, skip_special_tokens=False).strip()
-            st["assistant_texts"].append(text)
             st["messages"].append({"role": "assistant", "content": text})
 
             calls, bad = parse_tool_calls(text)
@@ -190,13 +187,7 @@ def run_multi_turn_rollouts(
             prog = min(1.0, env.valid_moves / max(1, st["init_blanks"]))
             r = correct + 0.35 * prog - 0.06 * env.invalid_moves - 0.08 * st["malformed"]
         rewards.append(float(r))
-        infos.append({
-            "env": st["family"],
-            "correct": correct,
-            "valid_moves": env.valid_moves,
-            "invalid_moves": env.invalid_moves,
-            "turns": len(st["assistant_texts"]),
-        })
+        infos.append({"env": st["family"], "correct": correct})
     return states, rewards, infos
 
 
@@ -206,28 +197,9 @@ def build_trajectory_example(
     max_seq_len: int = 1792,
 ) -> Optional[Tuple[np.ndarray, np.ndarray, np.ndarray]]:
     """Convert multi-turn rollout state into fixed-length `(x, y, assistant_mask)` arrays."""
-    im_start = tok.convert_tokens_to_ids(IM_START_TOKEN)
-    im_end = tok.convert_tokens_to_ids(IM_END_TOKEN)
     eot = tok.convert_tokens_to_ids(EOT_TOKEN)
-    nl_ids = encode_text(tok, "\n")
-
-    ep_ids: List[int] = []
-    ep_mask: List[float] = []
-    sys_added = False
-    for m in st["messages"]:
-        role, content = m["role"], m["content"]
-        if role == "system" and st["tools"] and not sys_added:
-            sys_added = True
-            content = format_system_prompt(tools=st["tools"], custom_system=content)
-        h_ids = [im_start] + encode_text(tok, f"{role}\n")
-        b_ids = encode_text(tok, content)
-        t_ids = [im_end] + nl_ids
-        ep_ids.extend(h_ids)
-        ep_mask.extend([0.0] * len(h_ids))
-        ep_ids.extend(b_ids)
-        ep_mask.extend([1.0 if role == "assistant" else 0.0] * len(b_ids))
-        ep_ids.extend(t_ids)
-        ep_mask.extend([1.0 if role == "assistant" else 0.0] * len(t_ids))
+    ep_ids, bool_mask = tokenize_chat_with_assistant_mask(tok, st["messages"], tools=st["tools"])
+    ep_mask = [1.0 if m else 0.0 for m in bool_mask]
 
     if len(ep_ids) < 4:
         return None
@@ -251,7 +223,6 @@ def main():
     parser.add_argument("--env_mode", type=str, default="csp", choices=["csp", "sudoku"])
     parser.add_argument("--init_from", type=str, required=True)
     parser.add_argument("--ref_ckpt", type=str, default="")
-    parser.add_argument("--step_offset", type=int, default=0)
     parser.add_argument("--out_dir", type=str, default=os.path.expanduser("~/data/sudoku_gemma3_270m_maxtext_tunix/checkpoints/stage4_grpo"))
     parser.add_argument("--log_file", type=str, default=os.path.expanduser("~/data/sudoku_gemma3_270m_maxtext_tunix/logs/stage4_grpo.jsonl"))
     parser.add_argument("--grpo_steps", type=int, default=180)
@@ -271,7 +242,6 @@ def main():
     parser.add_argument("--eval_every", type=int, default=15)
     parser.add_argument("--save_every", type=int, default=30)
     parser.add_argument("--max_hours", type=float, default=5.0)
-    parser.add_argument("--remat", action="store_true", default=True)
     parser.add_argument("--seed", type=int, default=777)
     parser.add_argument("--wandb_project", type=str, default="gemma3-270m-maxtext-tunix")
     parser.add_argument("--wandb_group", type=str, default="gemma3-270m-maxtext-tunix-v5e8")
@@ -318,7 +288,7 @@ def main():
             print(f"[W&B] Init warning: {e}", flush=True)
 
     ref_path = args.ref_ckpt if args.ref_ckpt else args.init_from
-    policy, _ = load_tunix_gemma3(args.init_from, mesh, param_dtype=jnp.float32, remat=args.remat)
+    policy, _ = load_tunix_gemma3(args.init_from, mesh, param_dtype=jnp.float32, remat=True)
     ref_model, _ = load_tunix_gemma3(ref_path, mesh, param_dtype=jnp.bfloat16, remat=False)
     rollout_model, _ = load_tunix_gemma3(args.init_from, mesh, param_dtype=jnp.bfloat16, remat=False)
 
@@ -439,15 +409,15 @@ def main():
             wb_run.log({"val_rl/acc": acc, "val_rl/mean_reward": mr, **{f"val_rl/{k}": v for k, v in env_sum.items()}}, step=step_num)
         return acc, mr
 
-    best_val_acc, best_val_r = run_val_eval(args.step_offset)
-    save_tunix_gemma3(policy, os.path.join(out_dir, "best"), meta={"stage": stage_tag, "step": args.step_offset, "val_acc": round(best_val_acc, 4), "val_r": round(best_val_r, 4)})
+    best_val_acc, best_val_r = run_val_eval(0)
+    save_tunix_gemma3(policy, os.path.join(out_dir, "best"), meta={"stage": stage_tag, "step": 0, "val_acc": round(best_val_acc, 4), "val_r": round(best_val_r, 4)})
 
     t_start = time.time()
     reward_hist: List[float] = []
-    last_step = args.step_offset
+    last_step = 0
 
     for step in range(args.grpo_steps):
-        gstep = args.step_offset + step + 1
+        gstep = step + 1
         last_step = gstep
         t_step = time.time()
 
@@ -502,14 +472,13 @@ def main():
 
         # Normalize per-token weights so each active trajectory contributes equally, then pad to multiple of global_train_batch
         for tr in trajs:
-            tok_sum = max(float(tr["m"].sum()), 1.0)
-            tr["w"] = (tr["m"] / tok_sum) / float(n_active)
+            m = tr.pop("m")
+            tr["w"] = (m / max(float(m.sum()), 1.0)) / float(n_active)
         n_pad = (-n_active) % global_train_batch
         for _ in range(n_pad):
             trajs.append({
                 "x": np.full(args.train_seq_len, eot_id, dtype=np.int32),
                 "y": np.zeros(args.train_seq_len, dtype=np.int32),
-                "m": np.zeros(args.train_seq_len, dtype=np.float32),
                 "w": np.zeros(args.train_seq_len, dtype=np.float32),
                 "adv": np.float32(0.0),
             })
@@ -555,7 +524,7 @@ def main():
             "elapsed_min": round((time.time() - t_start) / 60.0, 1),
         }
         print(
-            f"[{stage_tag}] step={gstep:3d}/{args.step_offset + args.grpo_steps} | r={mean_r:.3f} (ma={moving_r:.3f}) | "
+            f"[{stage_tag}] step={gstep:3d}/{args.grpo_steps} | r={mean_r:.3f} (ma={moving_r:.3f}) | "
             f"kl={total_kl:.4f} | gn={last_gn:.2f} | mix={mixed_groups}/{args.prompts_per_step} act={n_active}/{global_rollout_batch} | "
             f"acc={acc_sum} | roll={t_rollout:.1f}s tot={dt_step:.1f}s | {rec['elapsed_min']:.1f}m",
             flush=True,

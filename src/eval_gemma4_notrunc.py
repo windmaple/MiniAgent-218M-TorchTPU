@@ -216,30 +216,17 @@ def eval_suite_notrunc(
             if len(st["messages"]) > 40:
                 st["messages"] = st["messages"][:2] + st["messages"][-38:]
 
-    all_recs = [
-        {
-            "solved": 1.0 if st["solved"] else 0.0,
-            "cell_acc": st["env"].exact_moves / max(1, st["env"].n_blanks),
-            "valid_moves": st["env"].valid_moves,
-            "invalid_moves": st["env"].invalid_moves,
-            "exact_first_move": 1.0 if st["env"].exact_moves >= 1 else 0.0,
-            "format_rate": st["format_ok"] / max(1, st["turns"]),
-            "trunc_ep": 1 if st["trunc_turns"] > 0 else 0,
-            "turn_toks": st["turn_toks"],
-        }
-        for st in states
-    ]
-    tot_v = sum(r["valid_moves"] for r in all_recs)
-    tot_inv = sum(r["invalid_moves"] for r in all_recs)
-    all_toks = [t for r in all_recs for t in r["turn_toks"]]
+    tot_v = sum(st["env"].valid_moves for st in states)
+    tot_inv = sum(st["env"].invalid_moves for st in states)
+    all_toks = [t for st in states for t in st["turn_toks"]]
     return {
-        "n": len(all_recs),
-        "solve_rate_pct": round(float(np.mean([r["solved"] for r in all_recs])) * 100.0, 2),
-        "cell_acc_pct": round(float(np.mean([r["cell_acc"] for r in all_recs])) * 100.0, 2),
+        "n": len(states),
+        "solve_rate_pct": round(float(np.mean([1.0 if st["solved"] else 0.0 for st in states])) * 100.0, 2),
+        "cell_acc_pct": round(float(np.mean([st["env"].exact_moves / max(1, st["env"].n_blanks) for st in states])) * 100.0, 2),
         "valid_move_rate_pct": round(tot_v / max(1, tot_v + tot_inv) * 100.0, 2),
-        "exact_first_move_pct": round(float(np.mean([r["exact_first_move"] for r in all_recs])) * 100.0, 2),
-        "format_rate_pct": round(float(np.mean([r["format_rate"] for r in all_recs])) * 100.0, 2),
-        "truncated_episodes": int(sum(r["trunc_ep"] for r in all_recs)),
+        "exact_first_move_pct": round(float(np.mean([1.0 if st["env"].exact_moves >= 1 else 0.0 for st in states])) * 100.0, 2),
+        "format_rate_pct": round(float(np.mean([st["format_ok"] / max(1, st["turns"]) for st in states])) * 100.0, 2),
+        "truncated_episodes": int(sum(1 for st in states if st["trunc_turns"] > 0)),
         "med_toks_per_turn": int(np.median(all_toks)) if all_toks else 0,
         "max_toks_per_turn": int(max(all_toks)) if all_toks else 0,
     }

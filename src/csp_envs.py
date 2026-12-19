@@ -1,15 +1,16 @@
 """Non-Sudoku Constraint Satisfaction & Grid Deduction Environments.
 
-Strictly excludes Sudoku and Sudoku box puzzles. Provides 6 genuinely distinct
+Strictly excludes Sudoku and Sudoku box puzzles. Provides 7 genuinely distinct
 CSP / grid-logic environments that teach 2D grid indexing (up to 9x9),
 set-difference candidate elimination, regional/group constraints, local
 neighborhood counting, and multi-turn interactive deduction with error recovery:
-  1. futoshiki       (4x4, 5x5, 6x6 inequality grid)
-  2. kenken          (4x4, 5x5, 6x6 arithmetic cage grid)
-  3. graph_coloring  (6..18 nodes, 3..9 colors, general CSP)
-  4. skyscrapers     (4x4, 5x5 visibility border clues)
-  5. minesweeper     (5x5, 6x6, 7x7 local 3x3 neighborhood deduction)
-  6. grid_set_ops    (4x4..9x9 arbitrary-group / row / col set elimination)
+  1. futoshiki           (4x4, 5x5, 6x6 inequality grid)
+  2. kenken              (4x4, 5x5, 6x6 arithmetic cage grid)
+  3. graph_coloring      (7..14 nodes, 4..9 colors, general CSP)
+  4. skyscrapers         (4x4, 5x5 visibility border clues)
+  5. minesweeper         (5x5, 6x6, 7x7 local 3x3 neighborhood deduction)
+  6. grid_set_ops        (4x4..9x9 arbitrary-group / row / col set elimination)
+  7. grid_set_ops_sparse (6x6 & 9x9 sparse arbitrary-group deduction)
 """
 import json
 import random
@@ -136,7 +137,6 @@ class FutoshikiEnv:
         self.board = [row[:] for row in self.solution]
         for r, c in cells[:n_blanks]:
             self.board[r][c] = 0
-        self.init_board = [row[:] for row in self.board]
         self.max_turns = n_blanks + 6
         self.invalid_moves = 0
         self.valid_moves = 0
@@ -319,7 +319,6 @@ class KenKenEnv:
         self.board = [row[:] for row in self.solution]
         for r, c in cells[:n_blanks]:
             self.board[r][c] = 0
-        self.init_board = [row[:] for row in self.board]
         self.max_turns = n_blanks + 6
         self.invalid_moves = 0
         self.valid_moves = 0
@@ -681,34 +680,31 @@ class GridSetOpsEnv:
     name = "grid_set_ops"
     tool_schema = PLACE_TOOL_SCHEMA
 
-    def __init__(self, n: int, seed: int, n_blanks: Optional[int] = None):
-        self.n = n
-        self.rng = random.Random(seed)
-        self.solution = _random_latin(n, self.rng)
-        # Define N distinct non-box "Groups" (each group has N cells with distinct values 1..N!)
-        # Build each group by picking one cell of each value 1..N (guaranteed valid, irregular non-box!)
-        by_val: Dict[int, List[Tuple[int, int]]] = {v: [] for v in range(1, n + 1)}
-        for r in range(n):
-            for c in range(n):
+    def _init_groups(self) -> None:
+        # Build N distinct non-box "Groups" (each group has N cells with distinct values 1..N)
+        by_val: Dict[int, List[Tuple[int, int]]] = {v: [] for v in range(1, self.n + 1)}
+        for r in range(self.n):
+            for c in range(self.n):
                 by_val[self.solution[r][c]].append((r, c))
-        for v in range(1, n + 1):
+        for v in range(1, self.n + 1):
             self.rng.shuffle(by_val[v])
         self.groups: List[List[Tuple[int, int]]] = []
         self.cell_to_group: Dict[Tuple[int, int], int] = {}
-        for g_idx in range(n):
-            cells = sorted(by_val[v][g_idx] for v in range(1, n + 1))
+        for g_idx in range(self.n):
+            cells = sorted(by_val[v][g_idx] for v in range(1, self.n + 1))
             self.groups.append(cells)
             for cell in cells:
                 self.cell_to_group[cell] = g_idx
 
+    def __init__(self, n: int, seed: int, n_blanks: Optional[int] = None):
+        self.n = n
+        self.rng = random.Random(seed)
+        self.solution = _random_latin(n, self.rng)
+        self._init_groups()
+
         # Blank cells with guaranteed deductive solvability (peel cells with unique candidate!)
         if n_blanks is None:
-            if n <= 5:
-                n_blanks = self.rng.randint(4, min(10, n * n // 2))
-            elif n <= 7:
-                n_blanks = self.rng.randint(6, 14)
-            else:
-                n_blanks = self.rng.randint(6, 14)
+            n_blanks = self.rng.randint(4, min(10, n * n // 2)) if n <= 5 else self.rng.randint(6, 14)
 
         self.board = [row[:] for row in self.solution]
         candidates_to_blank = [(r, c) for r in range(n) for c in range(n)]
@@ -850,21 +846,7 @@ class GridSetOpsSparseEnv(GridSetOpsEnv):
         self.rng = random.Random(seed)
         self.single_move = single_move
         self.solution = _random_latin(n, self.rng)
-
-        # Build strictly non-box irregular groups (1 cell of each value per group, randomized)
-        by_val: Dict[int, List[Tuple[int, int]]] = {v: [] for v in range(1, n + 1)}
-        for r in range(n):
-            for c in range(n):
-                by_val[self.solution[r][c]].append((r, c))
-        for v in range(1, n + 1):
-            self.rng.shuffle(by_val[v])
-        self.groups: List[List[Tuple[int, int]]] = []
-        self.cell_to_group: Dict[Tuple[int, int], int] = {}
-        for g_idx in range(n):
-            cells = sorted(by_val[v][g_idx] for v in range(1, n + 1))
-            self.groups.append(cells)
-            for cell in cells:
-                self.cell_to_group[cell] = g_idx
+        self._init_groups()
 
         if n_blanks is None:
             n_blanks = self.rng.randint(14, 22) if n == 6 else self.rng.randint(24, 44)
@@ -907,19 +889,15 @@ class GridSetOpsSparseEnv(GridSetOpsEnv):
         self.max_turns = 1 if single_move else min(10, blanked + 2)
         self.invalid_moves = 0
         self.valid_moves = 0
-        self.exact_moves = 0
 
     def step(self, args: Dict[str, Any]) -> Tuple[Dict[str, Any], bool]:
         resp, solved = super().step(args)
-        if resp.get("ok"):
+        if resp.get("ok") and self.single_move:
             r, c, v = int(args["row"]) - 1, int(args["col"]) - 1, int(args["value"])
-            if v == self.solution[r][c]:
-                self.exact_moves += 1
-            if self.single_move:
-                # Single-move sparse deduction succeeds iff the exact forced digit was placed
-                is_exact = (v == self.solution[r][c])
-                resp["solved"] = is_exact
-                return resp, is_exact
+            # Single-move sparse deduction succeeds iff the exact forced digit was placed
+            is_exact = (v == self.solution[r][c])
+            resp["solved"] = is_exact
+            return resp, is_exact
         return resp, solved
 
     def expert_next_move(self) -> Optional[Tuple[int, int, int, str]]:
@@ -991,15 +969,12 @@ class MinesweeperEnv:
                     1 for dr in (-1, 0, 1) for dc in (-1, 0, 1)
                     if (dr or dc) and (r + dr, c + dc) in self.mines
                 )
-        # Reveal all safe cells except 1..4 target hidden cells adjacent to revealed clues
+        # Reveal all safe cells except 2 target hidden cells adjacent to revealed clues
         self.revealed = {(r, c) for r in range(n) for c in range(n) if (r, c) not in self.mines}
-        # Pick 1..3 hidden cells (mix of mines & safe) that are strictly deducible!
-        self.hidden: Set[Tuple[int, int]] = set(self.mines)
         safe_list = list(self.revealed)
         self.rng.shuffle(safe_list)
         for cell in safe_list[:2]:
             self.revealed.remove(cell)
-            self.hidden.add(cell)
         self.marked: Dict[Tuple[int, int], str] = {}
         self.max_turns = 4
         self.invalid_moves = 0
@@ -1087,8 +1062,6 @@ class MinesweeperEnv:
 # ============================================================
 # Factory for All Non-Sudoku CSP Environments
 # ============================================================
-
-CSP_ENV_FAMILIES = ["futoshiki", "kenken", "graph_coloring", "skyscrapers", "grid_set_ops", "grid_set_ops_sparse", "minesweeper"]
 
 
 def make_csp_env(family: str, seed: int, difficulty: str = "medium"):

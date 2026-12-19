@@ -82,7 +82,37 @@ def format_chat(
 
 
 TOOL_CALL_RE = re.compile(r"<tool_call>\s*(.*?)\s*</tool_call>", re.DOTALL)
-THINK_RE = re.compile(r"<think>(.*?)</think>", re.DOTALL)
+
+
+def tokenize_chat_with_assistant_mask(
+    tok,
+    messages: List[Dict[str, str]],
+    tools: Optional[List[Dict[str, Any]]] = None,
+) -> Tuple[List[int], List[bool]]:
+    """Tokenize chat messages and return `(token_ids, is_assistant_mask)`."""
+    im_start = tok.convert_tokens_to_ids(IM_START_TOKEN)
+    im_end = tok.convert_tokens_to_ids(IM_END_TOKEN)
+    nl_ids = encode_text(tok, "\n")
+
+    ep_ids: List[int] = []
+    ep_mask: List[bool] = []
+    sys_added = False
+    for m in messages:
+        role, content = m["role"], m["content"]
+        if role == "system" and tools and not sys_added:
+            sys_added = True
+            content = format_system_prompt(tools=tools, custom_system=content)
+        header_ids = [im_start] + encode_text(tok, f"{role}\n")
+        body_ids = encode_text(tok, content)
+        tail_ids = [im_end] + nl_ids
+        is_asst = role == "assistant"
+        ep_ids.extend(header_ids)
+        ep_mask.extend([False] * len(header_ids))
+        ep_ids.extend(body_ids)
+        ep_mask.extend([is_asst] * len(body_ids))
+        ep_ids.extend(tail_ids)
+        ep_mask.extend([is_asst] * len(tail_ids))
+    return ep_ids, ep_mask
 
 
 def parse_tool_calls(text: str) -> Tuple[List[Dict[str, Any]], int]:
@@ -107,10 +137,3 @@ def parse_tool_calls(text: str) -> Tuple[List[Dict[str, Any]], int]:
         except Exception:
             malformed += 1
     return calls, malformed
-
-
-def extract_think_and_response(text: str) -> Tuple[Optional[str], str]:
-    m = THINK_RE.search(text)
-    if m:
-        return m.group(1).strip(), (text[: m.start()] + text[m.end() :]).strip()
-    return None, text.strip()
