@@ -72,18 +72,18 @@ The codebase is intentionally kept minimal and student-friendly: simple 8-chip d
 - [train_tunix_sft.py](src/train_tunix_sft.py) - Stage 3 native Tunix `PeftTrainer.train()` (`flax.nnx`) full-weight SFT with Grain `MapDataset` and plain assistant-masked Optax CE loss.
 - [train_tunix_grpo.py](src/train_tunix_grpo.py) - Stages 4-5 multi-turn GRPO RL trainer (`--env_mode csp` for Stage 4 non-Sudoku CSPs, `--env_mode sudoku` for Stage 5 disjoint Sudoku RL) using Tunix native `VanillaRollout`, Grain batching, and plain unchunked `selective_log_softmax` + `compute_kl_divergence(..., method="low_var_kl")`.
 - [sudoku_eval_tunix.py](src/sudoku_eval_tunix.py), [eval_gemma4_notrunc.py](src/eval_gemma4_notrunc.py) - Strictly held-out 264-board 4-suite Sudoku evaluator using Tunix native `VanillaRollout`, plus the zero-truncation Gemma 4 E2B-it baseline using Tunix's built-in `tunix.models.gemma4` + `tunix.generate.sampler.Sampler` (pure JAX/Tunix, no TorchTPU).
-- [infer_vllm.py](src/infer_vllm.py), [infer_sglang.py](src/infer_sglang.py) - Offline multi-turn Sudoku inference scripts for the final Stage 5 HuggingFace `safetensors` checkpoint using **vLLM** (`vllm` / `vllm-tpu`) and **SGLang** (`sglang` / `sglang-jax`).
+- [infer_vllm.py](src/infer_vllm.py) - Offline batched multi-turn Sudoku inference for the final Stage 5 HuggingFace `safetensors` checkpoint using **vLLM** (`vllm-tpu` on TPU or `vllm` on GPU).
 - [csp_envs.py](src/csp_envs.py), [prepare_data.py](src/prepare_data.py), [tokenizer_utils.py](src/tokenizer_utils.py) - 7 strictly non-Sudoku CSP/grid-deduction environments, `"sudoku"`-filtered data prep, and thin chat/tool-call helpers around built-in `transformers.AutoTokenizer`.
 
-## Inference with vLLM and SGLang
-Stage 5 exports the final checkpoint (`checkpoints/stage5_grpo_sudoku/best`) to standard HuggingFace `model.safetensors` + `config.json` + tokenizer files via Tunix's built-in `params_safetensors.export_to_hf_state_dict`:
+## Inference with vLLM
+Stage 5 exports the final checkpoint (`checkpoints/stage5_grpo_sudoku/best`) to standard HuggingFace `model.safetensors` + `config.json` + tokenizer files via Tunix's built-in `params_safetensors.export_to_hf_state_dict`. Verified live on TPU v5e with `vllm-tpu==0.35.0` (`tp_size=1`, `8/8 = 100.0%` on 4x4 play at `1,507 tok/s`):
 
 ```bash
-# vLLM (works with vllm-tpu on TPU or vllm on GPU)
+# Install vLLM for TPU (in a separate env)
+conda create -y -n vllm-tpu python=3.12
+uv pip install --python "$HOME/miniforge3/envs/vllm-tpu/bin/python" vllm-tpu
+
+# Run inference on the final Stage 5 checkpoint
 python src/infer_vllm.py --suite 4x4 --num_puzzles 8 --verbose
 python src/infer_vllm.py --suite all --num_puzzles 0
-
-# SGLang (auto-detects sglang-jax on TPU or sglang on GPU)
-python src/infer_sglang.py --suite 4x4 --num_puzzles 8 --verbose
-python src/infer_sglang.py --suite all --num_puzzles 0
 ```

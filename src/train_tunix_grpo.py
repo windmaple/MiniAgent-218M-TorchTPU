@@ -107,7 +107,7 @@ def save_tunix_gemma3(model: tunix_gemma3.Gemma3, ckpt_dir: str, meta: Dict[str,
     os.replace(tmp_dir, ckpt_dir)
 
 def export_tunix_gemma3_to_hf(model: tunix_gemma3.Gemma3, out_dir: str, tok) -> None:
-    """Export Tunix Gemma 3 270M to standard HF `model.safetensors` + `config.json` + tokenizer (for vLLM/SGLang)."""
+    """Export Tunix Gemma 3 270M to standard HF `model.safetensors` + `config.json` + tokenizer (for vLLM)."""
     cfg = tunix_gemma3.ModelConfig.gemma3_270m()
     hf_state = params_safetensors.export_to_hf_state_dict(
         model, cfg, hf_variant=params_safetensors.HfVariant.CAUSAL_LM
