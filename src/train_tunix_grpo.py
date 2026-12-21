@@ -26,6 +26,8 @@ import optax
 import orbax.checkpoint as ocp
 from flax import nnx
 from jax.sharding import AxisType, NamedSharding, PartitionSpec as P
+from safetensors.flax import save_file as save_safetensors
+from transformers import AutoConfig
 from tunix.models.gemma3 import model as tunix_gemma3
 from tunix.models.gemma3 import params_safetensors
 from tunix.rl import common as rl_common
@@ -41,6 +43,7 @@ from csp_envs import fmt_tool_resp, make_csp_env
 from sudoku_eval_tunix import HeldOutSudokuEnv, SUDOKU_TOOL_SCHEMA
 from tokenizer_utils import (
     EOT_TOKEN,
+    GEMMA3_TOKENIZER_ID,
     IM_END_TOKEN,
     encode_text,
     format_chat,
@@ -102,6 +105,20 @@ def save_tunix_gemma3(model: tunix_gemma3.Gemma3, ckpt_dir: str, meta: Dict[str,
     if os.path.exists(ckpt_dir):
         shutil.rmtree(ckpt_dir)
     os.replace(tmp_dir, ckpt_dir)
+
+def export_tunix_gemma3_to_hf(model: tunix_gemma3.Gemma3, out_dir: str, tok) -> None:
+    """Export Tunix Gemma 3 270M to standard HF `model.safetensors` + `config.json` + tokenizer (for vLLM/SGLang)."""
+    cfg = tunix_gemma3.ModelConfig.gemma3_270m()
+    hf_state = params_safetensors.export_to_hf_state_dict(
+        model, cfg, hf_variant=params_safetensors.HfVariant.CAUSAL_LM
+    )
+    hf_state = {k: jax.device_get(jnp.asarray(v, dtype=jnp.bfloat16)) for k, v in hf_state.items()}
+    os.makedirs(out_dir, exist_ok=True)
+    save_safetensors(hf_state, os.path.join(out_dir, "model.safetensors"))
+    AutoConfig.from_pretrained(GEMMA3_TOKENIZER_ID).save_pretrained(out_dir)
+    tok.save_pretrained(out_dir)
+    print(f"[tunix] Exported {len(hf_state)} HF tensors -> {out_dir}/model.safetensors", flush=True)
+
 
 SUDOKU_FAMILY_SPECS = {
     "sudoku_4x4": (2, 2, 7, 12),
@@ -622,6 +639,8 @@ def main():
     save_tunix_gemma3(policy, os.path.join(out_dir, "final"), meta={"stage": stage_tag, "step": last_step, "val_acc": round(final_acc, 4), "val_r": round(final_r, 4)})
     if final_acc > best_val_acc or (final_acc == best_val_acc and final_r >= best_val_r):
         save_tunix_gemma3(policy, os.path.join(out_dir, "best"), meta={"stage": stage_tag, "step": last_step, "val_acc": round(final_acc, 4), "val_r": round(final_r, 4)})
+    best_model = load_tunix_gemma3(os.path.join(out_dir, "best"), mesh, param_dtype=jnp.bfloat16, remat=False)
+    export_tunix_gemma3_to_hf(best_model, os.path.join(out_dir, "best"), tok)
     latest_path = os.path.join(out_dir, "latest")
     if os.path.exists(latest_path):
         shutil.rmtree(latest_path, ignore_errors=True)

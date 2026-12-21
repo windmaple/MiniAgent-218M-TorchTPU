@@ -16,15 +16,7 @@ import random
 import time
 from typing import Any, Dict, List, Tuple
 
-import jax
-import jax.numpy as jnp
 import numpy as np
-import orbax.checkpoint as ocp
-from flax import nnx
-from jax.sharding import AxisType, NamedSharding, PartitionSpec as P
-from tunix.models.gemma3 import model as tunix_gemma3
-from tunix.models.gemma3 import params_safetensors
-from tunix.rl.rollout import base_rollout, vanilla_rollout
 
 from csp_envs import fmt_grid, fmt_tool_resp
 from tokenizer_utils import (
@@ -37,8 +29,16 @@ from tokenizer_utils import (
 )
 
 
-def load_tunix_gemma3(ckpt_dir: str, mesh: jax.sharding.Mesh) -> Tuple[tunix_gemma3.Gemma3, Dict[str, Any]]:
+def load_tunix_gemma3(ckpt_dir: str, mesh) -> Tuple[Any, Dict[str, Any]]:
     """Load Tunix Gemma 3 270M (BF16) from HF `*.safetensors` or Orbax onto a DP mesh."""
+    import jax
+    import jax.numpy as jnp
+    import orbax.checkpoint as ocp
+    from flax import nnx
+    from jax.sharding import NamedSharding, PartitionSpec as P
+    from tunix.models.gemma3 import model as tunix_gemma3
+    from tunix.models.gemma3 import params_safetensors
+
     ckpt_dir = os.path.abspath(os.path.expanduser(ckpt_dir))
     cfg = tunix_gemma3.ModelConfig.gemma3_270m(
         sharding_config=tunix_gemma3.ShardingConfig.get_default_sharding(is_sampling=True)
@@ -237,7 +237,7 @@ class HeldOutSudokuEnv:
 
 
 def eval_sudoku_suite(
-    rollout: vanilla_rollout.VanillaRollout,
+    rollout,
     tok,
     eos_ids: List[int],
     box_r: int,
@@ -249,6 +249,7 @@ def eval_sudoku_suite(
     prefill_len: int,
     max_new_tokens: int,
 ) -> Dict[str, Any]:
+    from tunix.rl.rollout import base_rollout
     envs = [HeldOutSudokuEnv(box_r, box_c, n_blanks=n_blanks, seed=base_seed + i) for i in range(n_puzzles)]
     states = [
         {
@@ -329,6 +330,10 @@ def eval_sudoku_suite(
 
 
 def main():
+    import jax
+    from jax.sharding import AxisType
+    from tunix.rl.rollout import base_rollout, vanilla_rollout
+
     parser = argparse.ArgumentParser()
     parser.add_argument("--ckpt", type=str, required=True, help="HF safetensors or Tunix Orbax checkpoint dir")
     parser.add_argument("--label", type=str, required=True)
